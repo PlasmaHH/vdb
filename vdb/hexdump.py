@@ -59,6 +59,8 @@ def _dump_tree( ):
         tbl.append( [ x[0], x[1], int(x[1]) - int(x[0]), vdb.shorten.symbol(x[2]) ] )
     vdb.util.print_table(tbl)
 
+# XXX This should really be part of memory so the pointer pretty printer can use that info too
+# Command should be "memory annotate" then?
 def get_annotation( xaddr, symtree ):
 #    vdb.util.bark() # print("BARK")
 #    print(f"{symtree=}")

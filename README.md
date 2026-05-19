@@ -43,6 +43,9 @@ under x86_64 Linux with gcc > 10.
     * [graph](#graph)
     * [profile](#profile)
     * [rtos](#rtos)
+    * [rtt](#rtt)
+    * [swo](#swo)
+    * [hardfault](#hardfault)
     * [va](#va)
     * [llist linked list tools](#llist-linked-list-tools)
     * [svd file support](#svd-file-support)
@@ -274,6 +277,21 @@ Currently supported:
 
 [You can find detailed information about this module here](doc/RTOS.md)
 
+## rtt
+The RTT (Real Time Transfer) module reads SEGGER RTT output from embedded targets via shared memory buffers. It uses watchpoints on the write offset to detect new data and can stream output continuously.
+
+[You can find detailed information about this module here](doc/RTT.md)
+
+## swo
+The SWO (Serial Wire Output) module captures and displays output from ARM Cortex-M targets via the SWO pin. It connects to a TCP server (typically provided by a debug probe) that decodes the raw SWO protocol. Supports ITM channels, PC trace profiling, and rich text formatting.
+
+[You can find detailed information about this module here](doc/SWO.md)
+
+## hardfault
+The hardfault module assists in diagnosing ARM Cortex-M hard faults by reading and interpreting the fault status registers (UFSR, BFSR, MMFSR) from the System Control Block. It also attempts to recover the original Program Counter from the stack frame.
+
+[You can find detailed information about this module here](doc/HARDFAULT.md)
+
 ## va
 Allows you to inspect variable argument functions
 [You can find detailed information about this module here](doc/VA.md)
@@ -308,6 +326,7 @@ This is an easy list of external commands. If not specified anything, the binary
 additional argument. You can place after a `:` additional default arguments and/or embed `{file}`  inside there. Ending
 the command just in `:`  will suppress the file passing. You can always put additional arguments.
 
+[You can find detailed information about this module here](doc/PIPE.md)
 
 ## bmp
 
@@ -326,6 +345,8 @@ theme that you can easily switch between.
 ## Reconnect
 Provides a `reconnect`  command. It will try to re-do the last `target`  command being executed. It can not always
 capture the last one though as gdb does not provide us with all updates.
+
+[You can find detailed information about this module here](doc/RECONNECT.md)
 
 # global functionality
 There is some functionality used by multiple modules. Whenever possible we load this lazily so it doesn't get used when

@@ -282,7 +282,42 @@ def chain( ptr, archsize = None, maxlen = 8, test_for_ascii = True, minascii = N
         raise
     return (ret,pure)
 
+class PointerPrinter:
+
+    def __init__( self, val ):
+        self.val = val
+
+    def to_string( self ):
+#        print("POINTER PRINTER")
+#        print("CALL RAW")
+        ret = self.val.format_string(raw=True)
+#        print("CALL COLOR")
+        cptr,_,_,_,_ = color(self.val)
+#        print("CALL REPLACE")
+        ret = ret.replace(f"{int(self.val):#0x}",cptr)
+#        print("GET SYMBOLS")
+        syms = vdb.memory.get_symbols(int(self.val),1)
+#        print(f"{syms=}")
+#        print(f"{len(syms)=}")
+        if( len(syms) ):
+            syms = syms[int(self.val)]
+            syms = syms.pop()
+            syms = syms[2]
+            if( ret.find(syms) == -1 ):
+                ret += f" <{syms}>"
+#            print(f"{ret.find(syms)=}")
+#            print(f"{syms=}")
+#        ret,pure = chain(self.val)
+        return ret
+
+def _pointer_printer( val ):
+    t = val.type.strip_typedefs()
+    if( t.code != gdb.TYPE_CODE_PTR ):
+        return None
+
+    return PointerPrinter(val)
 
 
+gdb.pretty_printers.append(_pointer_printer)
 
 # vim: tabstop=4 shiftwidth=4 expandtab ft=python
