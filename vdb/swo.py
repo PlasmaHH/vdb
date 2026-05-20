@@ -387,7 +387,7 @@ def start_swo( flags, argv ):
     swo = SWO(host,port)
 
 @vdb.event.stop()
-def flush_trace( ):
+def flush_trace( _ = None ):
     if( pc_trace_f is not None ):
         pc_trace_f.flush()
 

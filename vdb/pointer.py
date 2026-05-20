@@ -284,15 +284,16 @@ def chain( ptr, archsize = None, maxlen = 8, test_for_ascii = True, minascii = N
 
 class PointerPrinter:
 
-    def __init__( self, val ):
+    def __init__( self, val, prefix="" ):
         self.val = val
+        self.prefix=prefix
 
     def to_string( self ):
 #        print("POINTER PRINTER")
 #        print("CALL RAW")
-        ret = self.val.format_string(raw=True)
+        ret = self.prefix + self.val.format_string(raw=True)
 #        print("CALL COLOR")
-        cptr,_,_,_,_ = color(self.val)
+        cptr,_,_,_,_ = color(int(self.val))
 #        print("CALL REPLACE")
         ret = ret.replace(f"{int(self.val):#0x}",cptr)
 #        print("GET SYMBOLS")
@@ -312,10 +313,14 @@ class PointerPrinter:
 
 def _pointer_printer( val ):
     t = val.type.strip_typedefs()
-    if( t.code != gdb.TYPE_CODE_PTR ):
-        return None
+    match(t.code):
+        case gdb.TYPE_CODE_PTR:
+            return PointerPrinter(val)
+        case gdb.TYPE_CODE_REF:
+            return PointerPrinter(val.address,"@")
+        case _:
+            return None
 
-    return PointerPrinter(val)
 
 
 gdb.pretty_printers.append(_pointer_printer)

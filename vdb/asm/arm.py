@@ -596,6 +596,9 @@ def vt_flow_tst( ins, frame, possible_registers, possible_flags , executes ):
 def vt_flow_it( ins, frame, possible_registers, possible_flags , executes ):
     mle = len(ins.mnemonic) - 1
     cond = ins.args[0]
+    cfname = flag_conditions.get(cond)
+    if( cfname is not None ):
+        cond = f"{cond} ({cfname[2]})"
     extext = f"Conditional execution of the next {mle} instructions."
     for i,c in enumerate(ins.mnemonic[1:]):
         if( c == "t" ):

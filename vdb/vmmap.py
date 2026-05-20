@@ -333,7 +333,7 @@ vmmap <cspec> - uses this colorspec
                     return
 
                 addr = None
-                print(f"{argv=}")
+#                print(f"{argv=}")
                 try:
                     addr = gdb.parse_and_eval(argv[0])
                     addr = int(addr)
