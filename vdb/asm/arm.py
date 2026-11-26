@@ -169,7 +169,8 @@ class asm_arg(vdb.asm.asm_arg_base):
             self.jmp_target = vdb.util.rxint( arg )
         elif( arg.startswith("#") ):
             if( arg.startswith("#0x") ):
-                self.immediate_hex = vdb.util.xint(arg[1:])
+                self.immediate = vdb.util.xint(arg[1:])
+                self.immediate_hex = True
             else:
                 self.immediate = int(arg[1:])
         elif( arg.startswith("[") and arg.endswith("]")):
@@ -512,10 +513,11 @@ def set_flags_result( flag_set, result, arg = None, val = None, flagset = "ZNVC"
 # Gets the proper args from 2 and 3 arg versions of the opcode
 def _extract_args_23( ins, possible_registers ):
     if( len(ins.arguments) == 2 ):
+        # "ands r0, r1" / "orrs r0, #5": first operand is both destination and left
         dest    = ins.arguments[0]
-        left,_  = ins.arguments[0].value( possible_registers )
+        left,_  = dest.value( possible_registers )
         right,_ = ins.arguments[1].value( possible_registers )
-    else: # assumed 3, might work for more too (those with that extra shift, doesnt matter for us here)
+    else: # assumed 3 (or more; the trailing shift operand is ignored here)
         dest    = ins.arguments[0]
         left,_  = ins.arguments[1].value( possible_registers )
         right,_ = ins.arguments[2].value( possible_registers )
@@ -532,24 +534,92 @@ def _format_unknown( msg, *args ):
 #    print(f"{uargs=}")
     return ret
 
+
+# ARM register banked names (cpsr names), mapped to their rN spelling. The
+# disassembler may emit either form (e.g. "sl" vs "r10"); the oracle and most
+# of the tooling use the rN form, so the flow handlers normalize through this.
+_arm_reg_names = {
+        "r0":"r0","r1":"r1","r2":"r2","r3":"r3","r4":"r4","r5":"r5",
+        "r6":"r6","r7":"r7","r8":"r8","r9":"r9","r10":"r10","r11":"r11",
+        "r12":"r12","r13":"r13","r14":"r14","r15":"r15",
+        "pc":"r15","lr":"r14","sp":"r13",
+        "fp":"r11","ip":"r12","sl":"r10","bl":"r11",
+        }
+
+def arm_reg_name( name ):
+    if( name is None ):
+        return None
+    return _arm_reg_names.get(name, name)
+
+
+# ARM 32-bit data-processing flag helpers. The old set_flags_result() was an
+# x86 copy that got C wrong for subtraction (ARM C is NOT-borrow) and relied
+# on operand bitsize for N. These use unsigned (python-int) values with the
+# carry bit handled explicitly. All results are kept 32-bit.
+def _arm_nz( result ):
+    # N and Z are defined on the whole 32-bit result
+    return ( ( 1 if ( result & 0x80000000 ) else 0 ), ( 1 if result == 0 else 0 ) )
+
+def _arm_v( op1, op2, result ):
+    # signed overflow: the sign bit changes between operands but not the result
+    return 1 if( ( op1 ^ result ) & ( op2 ^ result ) & 0x80000000 ) else 0
+
+def arm_set_nz( flags, result ):
+    # movs/orrs-and-imm: N and Z set from the result, C and V unchanged
+    n, z = _arm_nz( result )
+    flags.set( "N", n )
+    flags.set( "Z", z )
+    return flags.subset( { "N", "Z" } )
+
+def arm_set_logical( flags, result, left, right ):
+    # and/orr/eor (and tst/bic): N and Z from the result, C from the
+    # high-order bit of the second operand (the "shifted" value)
+    n, z = _arm_nz( result )
+    flags.set( "N", n )
+    flags.set( "Z", z )
+    flags.set( "C", 1 if ( right & 0x80000000 ) else 0 )
+    return flags.subset( { "N", "Z", "C" } )
+
+def arm_set_add( flags, result, left, right ):
+    # adds: N and Z from result, C from the unsigned overflow bit, V from
+    # signed overflow
+    n, z = _arm_nz( result )
+    flags.set( "N", n )
+    flags.set( "Z", z )
+    flags.set( "C", 1 if ( ( ( left & right ) | ( ( left | right ) & ~result ) ) & 0x80000000 ) else 0 )
+    flags.set( "V", _arm_v( left, right, result ) )
+    return flags.subset( { "N", "Z", "C", "V" } )
+
+def arm_set_sub( flags, result, left, right ):
+    # subs/cmp: N and Z from result, C is NOT-borrow (1 if left >= right),
+    # V from signed overflow
+    n, z = _arm_nz( result )
+    flags.set( "N", n )
+    flags.set( "Z", z )
+    flags.set( "C", 1 if( left >= right ) else 0 )
+    flags.set( "V", 1 if( ( ( left ^ right ) & ( left ^ result ) & 0x80000000 ) ) else 0 )
+    return flags.subset( { "N", "Z", "C", "V" } )
+
 def vt_flow_orr( ins, frame, possible_registers, possible_flags , executes ):
     dest,left,right = _extract_args_23( ins, possible_registers )
+    dreg = arm_reg_name( dest.register )
+    base = ins.base_mnemonic
 
     extext = _format_unknown( "Bitwise or of {0} and {1}, stored in register {2}", (left,"{:#0x}"),(right,"{:#0x}"),(ins.arguments[0].register,""))
     ftext = ""
-    if( ins.mnemonic == "orrs" ):
+    if( base == "orrs" ):
         possible_flags.unset( [ "N", "Z", "C" ] )
         ftext += ", setting flags"
 
     if( left is not None and right is not None ):
-        res = left | right
-        possible_registers.set( ins.arguments[1].register, res, origin = "flow_orr")
-        extext += f" => {res}{ftext}"
-        if( ins.mnemonic == "orrs" ):
-            filtered = set_flags_result( possible_flags, res, dest, left, "ZNC" )
+        res = ( left | right ) & 0xffffffff
+        possible_registers.set( dreg, res, origin = "flow_orr")
+        extext += f" => {res:#0x}{ftext}"
+        if( base == "orrs" ):
+            filtered = arm_set_logical( possible_flags, res, left, right )
             extext += f" to {filtered}"
     else:
-        possible_registers.set( ins.arguments[1].register, None, origin = "flow_orr")
+        possible_registers.set( dreg, None, origin = "flow_orr")
         extext += ftext
 
     ins.add_explanation(extext)
@@ -557,22 +627,49 @@ def vt_flow_orr( ins, frame, possible_registers, possible_flags , executes ):
 
 def vt_flow_and( ins, frame, possible_registers, possible_flags , executes ):
     dest,left,right = _extract_args_23( ins, possible_registers )
+    dreg = arm_reg_name( dest.register )
+    base = ins.base_mnemonic
 
     extext = _format_unknown( "Bitwise and of {0} and {1}, stored in register {2}", (left,"{:#0x}"),(right,"{:#0x}"),(ins.arguments[0].register,""))
     ftext = ""
-    if( ins.mnemonic == "ands" ):
+    if( base == "ands" ):
         possible_flags.unset( [ "N", "Z", "C" ] )
         ftext += ", setting flags"
 
     if( left is not None and right is not None ):
-        res = left & right
-        possible_registers.set( ins.arguments[1].register, res, origin = "flow_and")
-        extext += f" => {res}{ftext}"
-        if( ins.mnemonic == "ands" ):
-            filtered = set_flags_result( possible_flags, res, dest, left, "ZNC" )
+        res = ( left & right ) & 0xffffffff
+        possible_registers.set( dreg, res, origin = "flow_and")
+        extext += f" => {res:#0x}{ftext}"
+        if( base == "ands" ):
+            filtered = arm_set_logical( possible_flags, res, left, right )
             extext += f" to {filtered}"
     else:
-        possible_registers.set( ins.arguments[1].register, None, origin = "flow_and")
+        possible_registers.set( dreg, None, origin = "flow_and")
+        extext += ftext
+
+    ins.add_explanation(extext)
+    return (possible_registers,possible_flags)
+
+def vt_flow_eor( ins, frame, possible_registers, possible_flags , executes ):
+    dest,left,right = _extract_args_23( ins, possible_registers )
+    dreg = arm_reg_name( dest.register )
+    base = ins.base_mnemonic
+
+    extext = _format_unknown( "Bitwise exclusive-or of {0} and {1}, stored in register {2}", (left,"{:#0x}"),(right,"{:#0x}"),(ins.arguments[0].register,""))
+    ftext = ""
+    if( base == "eors" ):
+        possible_flags.unset( [ "N", "Z", "C" ] )
+        ftext += ", setting flags"
+
+    if( left is not None and right is not None ):
+        res = ( ( left ^ right ) & 0xffffffff )
+        possible_registers.set( dreg, res, origin = "flow_eor")
+        extext += f" => {res:#0x}{ftext}"
+        if( base == "eors" ):
+            filtered = arm_set_logical( possible_flags, res, left, right )
+            extext += f" to {filtered}"
+    else:
+        possible_registers.set( dreg, None, origin = "flow_eor")
         extext += ftext
 
     ins.add_explanation(extext)
@@ -586,9 +683,9 @@ def vt_flow_tst( ins, frame, possible_registers, possible_flags , executes ):
     possible_flags.unset( [ "N", "Z", "C" ] )
 
     if( left is not None and right is not None ):
-        res = left & right
-        extext += f" => {res}"
-        filtered = set_flags_result( possible_flags, res, dest, left, "ZNC" )
+        res = ( left & right ) & 0xffffffff
+        extext += f" => {res:#0x}"
+        filtered = arm_set_logical( possible_flags, res, left, right )
         extext += f" to {filtered}"
     else:
         pass
@@ -616,22 +713,263 @@ def vt_flow_it( ins, frame, possible_registers, possible_flags , executes ):
 
 def vt_flow_uxth( ins, frame, possible_registers, possible_flags , executes ):
 
+    dreg = arm_reg_name( ins.arguments[0].register )
     right,_ = ins.arguments[1].value( possible_registers )
 
     extext = f"Unsigned Extend Halfword, sets the higher 16 bits to 0"
     # XXX Rotation is not yet implemented
     if( right is not None ):
         res = right & 0xffff
-        possible_registers.set( ins.arguments[1].register, res, origin = "flow_uxth")
+        possible_registers.set( dreg, res, origin = "flow_uxth")
         extext += f", {right:#0x} & 0xffff => {res:#0x}"
     else:
-        possible_registers.set( ins.arguments[1].register, None, origin = "flow_uxth")
+        possible_registers.set( dreg, None, origin = "flow_uxth")
+
+    ins.add_explanation(extext)
+    return (possible_registers,possible_flags)
+
+def vt_flow_rev( ins, frame, possible_registers, possible_flags , executes ):
+    # byte reverse
+    dreg = arm_reg_name( ins.arguments[0].register )
+    right,_ = ins.arguments[1].value( possible_registers )
+    base = ins.base_mnemonic
+
+    if( base == "rev16" ):
+        what = "byte swap in each halfword"
+    elif( base == "revsh" ):
+        what = "byte reverse and sign-extend halfword"
+    else:
+        what = "byte reverse"
+
+    extext = f"{what} of {vdb.asm.format_unknown(right)}"
+    if( right is not None ):
+        rv = right & 0xffffffff
+        if( base == "rev16" ):
+            res = ( ( rv & 0xff00 ) >> 8 ) | ( ( rv & 0xff0000 ) << 8 ) | ( ( rv & 0xff000000 ) >> 8 ) | ( ( rv & 0xff ) << 8 )
+            res &= 0xffffffff
+        elif( base == "revsh" ):
+            # swap low two bytes, then sign-extend the result as a halfword
+            b = ( ( rv & 0xff ) << 8 ) | ( ( rv & 0xff00 ) >> 8 )
+            if( b & 0x8000 ):
+                b -= 0x10000
+            res = b & 0xffffffff
+        else:
+            res = ( ( rv & 0xff ) << 24 ) | ( ( rv & 0xff00 ) << 8 ) | ( ( rv & 0xff0000 ) >> 8 ) | ( ( rv >> 24 ) & 0xff )
+            res &= 0xffffffff
+        possible_registers.set( dreg, res, origin = f"flow_{base}" )
+        extext += f" => {res:#0x}"
+    else:
+        possible_registers.set( dreg, None, origin = f"flow_{base}" )
 
     ins.add_explanation(extext)
     return (possible_registers,possible_flags)
 
 
+def _arm_extend( right, base ):
+    rv = right & 0xffffffff
+    if( base == "uxtb" ):
+        return rv & 0xff
+    if( base == "sxtb" ):
+        b = rv & 0xff
+        if( b & 0x80 ):
+            b -= 0x100
+        return b - 0x100000000 if b < 0 else b
+    if( base == "uxth" ):
+        return rv & 0xffff
+    if( base == "sxth" ):
+        h = rv & 0xffff
+        if( h & 0x8000 ):
+            h -= 0x10000
+        return h - 0x100000000 if h < 0 else h
+    return None
+
+def vt_flow_uxt( ins, frame, possible_registers, possible_flags , executes ):
+    # uxtb / sxtb / uxth / sxth — byte/halfword sign/zero extends
+    dreg = arm_reg_name( ins.arguments[0].register )
+    base = ins.base_mnemonic
+    right,_ = ins.arguments[1].value( possible_registers )
+
+    extext = f"{base}: {vdb.asm.format_unknown(right)} extended to 32 bits"
+    if( right is not None ):
+        res = _arm_extend( right, base )
+        if( res is not None ):
+            possible_registers.set( dreg, res & 0xffffffff, origin = f"flow_{base}" )
+            extext += f" => {res:#0x}"
+        else:
+            possible_registers.set( dreg, None, origin = f"flow_{base}" )
+    else:
+        possible_registers.set( dreg, None, origin = f"flow_{base}" )
+
+    ins.add_explanation(extext)
+    return (possible_registers,possible_flags)
+
+
+def vt_flow_sxt( ins, frame, possible_registers, possible_flags , executes ):
+    # sxtb / sxth — dispatch target for the signed-extend family (synthesized
+    # the same way uxt handles the unsigned family)
+    return vt_flow_uxt( ins, frame, possible_registers, possible_flags, executes )
+
+def vt_flow_ror( ins, frame, possible_registers, possible_flags , executes ):
+    # ror r0,r1 is the same as ror r0,r0,r1 (rotate right)
+    dest, ror, ror2 = _extract_args_23( ins, possible_registers )
+    dreg = arm_reg_name( dest.register )
+    base = ins.base_mnemonic
+
+    extext = _format_unknown( "Rotate right {0} by {1} bits", ( ror, "" ), ( ror2, "" ))
+
+    ftext = ""
+    if( base == "rors" ):
+        possible_flags.unset( [ "N", "Z", "C" ] )
+        ftext += ", setting flags"
+
+    if( ror is not None and ror2 is not None ):
+        ror &= 0xffffffff
+        ror2 = ror2 & 0x1f
+        if( ror2 == 0 ):
+            res = ror
+            c = 1 if ( ror & 1 ) else 0
+        else:
+            res = ( ( ror >> ror2 ) | ( ror << ( 32 - ror2 ) ) ) & 0xffffffff
+            c = 1 if ( ( ror >> ( ror2 - 1 ) ) & 1 ) else 0
+        possible_registers.set( dreg, res, origin = "flow_ror" )
+        if( base == "rors" ):
+            n, z = _arm_nz( res )
+            possible_flags.set( "N", n )
+            possible_flags.set( "Z", z )
+            possible_flags.set( "C", c )
+            extext += f"{ftext} to {possible_flags.subset( { 'N','Z','C' } )}"
+        extext += f" => {res:#0x}"
+    else:
+        possible_registers.set( dreg, None )
+        extext += ftext
+
+    ins.add_explanation(extext)
+    return (possible_registers,possible_flags)
+
+def vt_flow_mul( ins, frame, possible_registers, possible_flags , executes ):
+    # mul r0, r1, r2: r0 = r1 * r2 (low 32 bits, does not affect flags)
+    to = ins.arguments[0]
+    dreg = arm_reg_name( to.register )
+    left,_  = ins.arguments[1].value( possible_registers )
+    right,_ = ins.arguments[2].value( possible_registers )
+
+    extext = f"Multiply {vdb.asm.format_unknown(left)} by {vdb.asm.format_unknown(right,'{}')}, storing the low 32 bits in {to}"
+    if( left is not None and right is not None ):
+        res = ( ( left & 0xffffffff ) * ( right & 0xffffffff ) ) & 0xffffffff
+        possible_registers.set( dreg, res, origin = "flow_mul" )
+        extext += f" => {res:#0x}"
+    else:
+        possible_registers.set( dreg, None, origin = "flow_mul" )
+
+    ins.add_explanation(extext)
+    return (possible_registers,possible_flags)
+
+def vt_flow_smull( ins, frame, possible_registers, possible_flags , executes ):
+    # smull r8, r9, r8, r5: 64-bit signed multiply, low word in arg0, high in arg1
+    lo = arm_reg_name( ins.arguments[0].register )
+    hi = arm_reg_name( ins.arguments[1].register )
+    left,_  = ins.arguments[2].value( possible_registers )
+    right,_ = ins.arguments[3].value( possible_registers )
+
+    extext = f"64-bit multiply of {vdb.asm.format_unknown(left)} by {vdb.asm.format_unknown(right,'{}')}"
+    if( left is not None and right is not None ):
+        l = left & 0xffffffff
+        r = right & 0xffffffff
+        l = l - 0x100000000 if ( l & 0x80000000 ) else l
+        r = r - 0x100000000 if ( r & 0x80000000 ) else r
+        prod = ( l * r ) & 0xffffffffffffffff
+        possible_registers.set( lo, prod & 0xffffffff, origin = "flow_smull" )
+        possible_registers.set( hi, ( prod >> 32 ) & 0xffffffff, origin = "flow_smull" )
+        extext += f" => {prod:#018x}"
+    else:
+        possible_registers.set( lo, None, origin = "flow_smull" )
+        possible_registers.set( hi, None, origin = "flow_smull" )
+
+    ins.add_explanation(extext)
+    return (possible_registers,possible_flags)
+
+def vt_flow_umull( ins, frame, possible_registers, possible_flags , executes ):
+    # umull r8, r9, r8, r5: 64-bit unsigned multiply
+    lo = arm_reg_name( ins.arguments[0].register )
+    hi = arm_reg_name( ins.arguments[1].register )
+    left,_  = ins.arguments[2].value( possible_registers )
+    right,_ = ins.arguments[3].value( possible_registers )
+
+    extext = f"64-bit unsigned multiply of {vdb.asm.format_unknown(left)} by {vdb.asm.format_unknown(right,'{}')}"
+    if( left is not None and right is not None ):
+        prod = ( ( left & 0xffffffff ) * ( right & 0xffffffff ) ) & 0xffffffffffffffff
+        possible_registers.set( lo, prod & 0xffffffff, origin = "flow_umull" )
+        possible_registers.set( hi, ( prod >> 32 ) & 0xffffffff, origin = "flow_umull" )
+        extext += f" => {prod:#018x}"
+    else:
+        possible_registers.set( lo, None, origin = "flow_umull" )
+        possible_registers.set( hi, None, origin = "flow_umull" )
+
+    ins.add_explanation(extext)
+    return (possible_registers,possible_flags)
+
+def vt_flow_udiv( ins, frame, possible_registers, possible_flags , executes ):
+    # udiv r9, r5, r6: r9 = r5 / r6 (unsigned); 0 if divisor is 0
+    to = ins.arguments[0]
+    dreg = arm_reg_name( to.register )
+    left,_  = ins.arguments[1].value( possible_registers )
+    right,_ = ins.arguments[2].value( possible_registers )
+
+    extext = f"Unsigned divide {vdb.asm.format_unknown(left)} by {vdb.asm.format_unknown(right,'{}')}, storing it in {to}"
+    if( left is not None and right is not None ):
+        left &= 0xffffffff
+        right &= 0xffffffff
+        if( right == 0 ):
+            res = 0
+            extext += " (divisor is zero, result is 0)"
+        else:
+            res = left // right
+        possible_registers.set( dreg, res & 0xffffffff, origin = "flow_udiv" )
+        extext += f" => {res:#0x}"
+    else:
+        possible_registers.set( dreg, None, origin = "flow_udiv" )
+
+    ins.add_explanation(extext)
+    return (possible_registers,possible_flags)
+
+def vt_flow_sdiv( ins, frame, possible_registers, possible_flags , executes ):
+    # sdiv r9, r5, r6: r9 = r5 / r6 (signed, truncates toward zero); 0 if divisor 0
+    to = ins.arguments[0]
+    dreg = arm_reg_name( to.register )
+    left,_  = ins.arguments[1].value( possible_registers )
+    right,_ = ins.arguments[2].value( possible_registers )
+
+    extext = f"Signed divide {vdb.asm.format_unknown(left)} by {vdb.asm.format_unknown(right,'{}')}, storing it in {to}"
+    if( left is not None and right is not None ):
+        l = left & 0xffffffff
+        r = right & 0xffffffff
+        l = l - 0x100000000 if ( l & 0x80000000 ) else l
+        r = r - 0x100000000 if ( r & 0x80000000 ) else r
+        if( r == 0 ):
+            res = 0
+            extext += " (divisor is zero, result is 0)"
+        else:
+            # truncation toward zero (ARM semantics)
+            q = abs(l) // abs(r)
+            res = q if ( ( l < 0 ) == ( r < 0 ) ) else -q
+            res &= 0xffffffff
+        possible_registers.set( dreg, res, origin = "flow_sdiv" )
+        extext += f" => {res:#0x}"
+    else:
+        possible_registers.set( dreg, None, origin = "flow_sdiv" )
+
+    ins.add_explanation(extext)
+    return (possible_registers,possible_flags)
+
+def vt_flow_nop( ins, frame, possible_registers, possible_flags , executes ):
+    # nop: no effect (thumb-1 encodes it as "mov r8, r8")
+    ins.add_explanation("No operation")
+    return (possible_registers,possible_flags)
+
 def vt_flow_bic( ins, frame, possible_registers, possible_flags , executes ):
+
+    dreg = arm_reg_name( ins.arguments[0].register )
+    base = ins.base_mnemonic
 
     # bic r1,r2 is the same as bic r1,r1,r2
     if( len(ins.arguments) <= 2 ):
@@ -646,19 +984,21 @@ def vt_flow_bic( ins, frame, possible_registers, possible_flags , executes ):
 
     extext = _format_unknown( f"Bitwise bit clear {0} & ~{1}", ( valleft, "" ), ( valright, "") )
     ftext = ""
-    if( ins.mnemonic == "bics" ):
+    if( base == "bics" ):
         possible_flags.unset( ["C", "N", "Z"] )
         ftext += ", setting flags CZN"
 
     if( valleft is not None and valright is not None ):
-        res = valleft & ~valright
-        possible_registers.set( ins.arguments[0].register, res, origin = "flow_bic" )
-        extext += f" => {res}{ftext}"
-        if( ins.mnemonic == "bics" ):
-            filtered = set_flags_result( possible_flags, res, ins.arguments[1], flagset = "ZNC" )
+        valleft &= 0xffffffff
+        valright &= 0xffffffff
+        res = ( valleft & ~valright ) & 0xffffffff
+        possible_registers.set( dreg, res, origin = "flow_bic" )
+        extext += f" => {res:#0x}{ftext}"
+        if( base == "bics" ):
+            filtered = arm_set_logical( possible_flags, res, valleft, valright )
             extext += f" to {filtered}"
     else:
-        possible_registers.set( ins.arguments[0].register, None, origin = "flow_bic" )
+        possible_registers.set( dreg, None, origin = "flow_bic" )
         extext += ftext
 
     ins.add_explanation(extext)
@@ -735,27 +1075,40 @@ def vt_flow_stmdb( ins, frame, possible_registers, possible_flags , executes ):
     ins.add_explanation(extext)
     return (possible_registers,possible_flags)
 
+def _arm_shift_c( op, count ):
+    # C after a shift: the bit shifted out of the low end of the 32-bit field
+    # (lsl: bit 32-count, lsr/asr: bit count-1); 0 if count >= 32
+    if( count < 1 or count >= 32 ):
+        return 0
+    return 1 if ( ( op >> ( 32 - count ) ) & 1 ) else 0
+
 def vt_flow_lsl( ins, frame, possible_registers, possible_flags , executes ):
     # XXX Many of these are almost the same, just the actual calculation differs. Unify them.
     # lsl r0,r1 is the same as lsl r0,r0,r1
     dest, lsl, lsr = _extract_args_23( ins, possible_registers )
+    dreg = arm_reg_name( dest.register )
+    base = ins.base_mnemonic
 
     extext = _format_unknown( "Logical shift left {0} by {1} bits", ( lsl, "" ), ( lsr, "" ))
 
     ftext = ""
-    if( ins.mnemonic == "lsls" ):
+    if( base == "lsls" ):
         possible_flags.unset( [ "N", "Z", "C" ] )
         ftext += ", setting flags"
 
     if( lsl is not None and lsr is not None ):
-        res = lsl << lsr
-        possible_registers.set( dest.register, res ,origin="flow_lsl" )
-        if( ins.mnemonic == "lsls" ):
-            filtered = set_flags_result( possible_flags, res, dest, lsl, "ZNC" )
-            extext += f"{ftext} to {filtered}"
-        extext += f" => {res}"
+        lsr = lsr & 0x1f
+        res = ( lsl << lsr ) & 0xffffffff
+        possible_registers.set( dreg, res, origin = "flow_lsl" )
+        if( base == "lsls" ):
+            n, z = _arm_nz( res )
+            possible_flags.set( "N", n )
+            possible_flags.set( "Z", z )
+            possible_flags.set( "C", _arm_shift_c( lsl, lsr ) )
+            extext += f"{ftext} to {possible_flags.subset( { 'N','Z','C' } )}"
+        extext += f" => {res:#0x}"
     else:
-        possible_registers.set( dest.register, None )
+        possible_registers.set( dreg, None )
         extext += ftext
 
     ins.add_explanation(extext)
@@ -765,24 +1118,64 @@ def vt_flow_lsl( ins, frame, possible_registers, possible_flags , executes ):
 def vt_flow_lsr( ins, frame, possible_registers, possible_flags , executes ):
     # XXX Many of these are almost the same, just the actual calculation differs. Unify them.
     # lsr r0,r1 is the same as lsr r0,r0,r1
-    dest, lsr, lsr = _extract_args_23( ins, possible_registers )
+    dest, lsr, lsr2 = _extract_args_23( ins, possible_registers )
+    dreg = arm_reg_name( dest.register )
+    base = ins.base_mnemonic
 
-    extext = _format_unknown( "Logical shift left {0} by {1} bits", ( lsr, "" ), ( lsr, "" ))
+    extext = _format_unknown( "Logical shift right {0} by {1} bits", ( lsr, "" ), ( lsr2, "" ))
 
     ftext = ""
-    if( ins.mnemonic == "lsrs" ):
+    if( base == "lsrs" ):
         possible_flags.unset( [ "N", "Z", "C" ] )
         ftext += ", setting flags"
 
-    if( lsr is not None and lsr is not None ):
-        res = lsr >> lsr
-        possible_registers.set( dest.register, res ,origin="flow_lsr" )
-        if( ins.mnemonic == "lsrs" ):
-            filtered = set_flags_result( possible_flags, res, dest, lsr, "ZNC" )
-            extext += f"{ftext} to {filtered}"
-        extext += f" => {res}"
+    if( lsr is not None and lsr2 is not None ):
+        lsr2 = lsr2 & 0x1f
+        res = ( lsr & 0xffffffff ) >> lsr2
+        possible_registers.set( dreg, res, origin = "flow_lsr" )
+        if( base == "lsrs" ):
+            n, z = _arm_nz( res )
+            possible_flags.set( "N", n )
+            possible_flags.set( "Z", z )
+            possible_flags.set( "C", _arm_shift_c( lsr, lsr2 ) )
+            extext += f"{ftext} to {possible_flags.subset( { 'N','Z','C' } )}"
+        extext += f" => {res:#0x}"
     else:
-        possible_registers.set( dest.register, None )
+        possible_registers.set( dreg, None )
+        extext += ftext
+
+    ins.add_explanation(extext)
+    return (possible_registers,possible_flags)
+
+
+def vt_flow_asr( ins, frame, possible_registers, possible_flags , executes ):
+    # asr r0,r1 is the same as asr r0,r0,r1 (arithmetic shift right)
+    dest, asr, asr2 = _extract_args_23( ins, possible_registers )
+    dreg = arm_reg_name( dest.register )
+    base = ins.base_mnemonic
+
+    extext = _format_unknown( "Arithmetic shift right {0} by {1} bits", ( asr, "" ), ( asr2, "" ))
+
+    ftext = ""
+    if( base == "asrs" ):
+        possible_flags.unset( [ "N", "Z", "C" ] )
+        ftext += ", setting flags"
+
+    if( asr is not None and asr2 is not None ):
+        asr &= 0xffffffff
+        asr2 = asr2 & 0x1f
+        signed = asr - 0x100000000 if ( asr & 0x80000000 ) else asr
+        res = ( signed >> asr2 ) & 0xffffffff
+        possible_registers.set( dreg, res, origin = "flow_asr" )
+        if( base == "asrs" ):
+            n, z = _arm_nz( res )
+            possible_flags.set( "N", n )
+            possible_flags.set( "Z", z )
+            possible_flags.set( "C", _arm_shift_c( asr, asr2 ) )
+            extext += f"{ftext} to {possible_flags.subset( { 'N','Z','C' } )}"
+        extext += f" => {res:#0x}"
+    else:
+        possible_registers.set( dreg, None )
         extext += ftext
 
     ins.add_explanation(extext)
@@ -798,14 +1191,9 @@ def vt_flow_cmp( ins, frame, possible_registers, possible_flags , executes ):
     possible_flags.unset( [ "N", "Z", "C", "V" ] )
 
     if( cmpl is not None and cmpr is not None ):
-        sumv = cmpl - cmpr
-        extext += f" => {sumv}"
-        set_flags_result( possible_flags, sumv, dr, cmpl, "ZNC" )
-            # Carry flag: 1 if result exceeds 32 bits
-#            possible_flags.set("C", int( (sumv >> 32) & 1 ))
-            # Overflow flag: 1 if signed overflow
-        possible_flags.set("V", int( ( (cmpl ^ cmpr) & (cmpl ^ sumv) ) & 0x80000000 ))
-        filtered = possible_flags.subset( { "Z","N","C","V" } )
+        sumv = ( cmpl - cmpr ) & 0xffffffff
+        extext += f" => {sumv:#0x}"
+        filtered = arm_set_sub( possible_flags, sumv, cmpl, cmpr )
         extext += f" to {filtered}"
     else:
         pass
@@ -817,29 +1205,28 @@ def vt_flow_cmp( ins, frame, possible_registers, possible_flags , executes ):
 
 def vt_flow_add( ins, frame, possible_registers, possible_flags , executes ):
     sumlarg, suml, sumr = _extract_args_23( ins, possible_registers )
+    dreg = arm_reg_name( sumlarg.register )
+    base = ins.base_mnemonic
 
     extext = f"Adding {vdb.asm.format_unknown(suml)} and {vdb.asm.format_unknown(sumr,'{}')}, storing it in {ins.arguments[0]}"
 
     ftext = ""
-    if( ins.mnemonic == "adds" ):
+    if( base == "adds" ):
         possible_flags.unset( [ "N", "Z", "C", "V" ] )
         ftext += ", setting flags"
 
     if( suml is not None and sumr is not None ):
-        sumv = suml + sumr
-        possible_registers.set( ins.arguments[0].register, sumv,origin="flow_add" )
-        extext += f" => {sumv}"
-        if( ins.mnemonic == "adds" ):
-            set_flags_result( possible_flags, sumv, sumlarg, suml, "ZNC" )
-            # Carry flag: 1 if result exceeds 32 bits
-#            possible_flags.set("C", int( (sumv >> 32) & 1 ))
-            # Overflow flag: 1 if signed overflow
-            possible_flags.set("V", int( ( (suml ^ sumr) & (suml ^ sumv) ) & 0x80000000 ))
-            filtered = possible_flags.subset( { "Z","N","C","V" } )
+        suml &= 0xffffffff
+        sumr &= 0xffffffff
+        sumv = ( suml + sumr ) & 0xffffffff
+        possible_registers.set( dreg, sumv,origin="flow_add" )
+        extext += f" => {sumv:#0x}"
+        if( base == "adds" ):
+            filtered = arm_set_add( possible_flags, sumv, suml, sumr )
             extext += f"{ftext} to {filtered}"
     else:
         extext += ftext
-        possible_registers.set( ins.arguments[0].register, None )
+        possible_registers.set( dreg, None )
         ins.arguments[0].argspec = ""
 
     ins.add_explanation(extext)
@@ -848,48 +1235,121 @@ def vt_flow_add( ins, frame, possible_registers, possible_flags , executes ):
 
 def vt_flow_sub( ins, frame, possible_registers, possible_flags , executes ):
     sublarg, subl, subr = _extract_args_23( ins, possible_registers )
+    dreg = arm_reg_name( sublarg.register )
+    base = ins.base_mnemonic
 
     extext = f"Subtracting {vdb.asm.format_unknown(subl)} and {vdb.asm.format_unknown(subr,'{}')}, storing it in {ins.arguments[0]}"
 
     ftext = ""
-    if( ins.mnemonic == "subs" ):
+    if( base == "subs" ):
         possible_flags.unset( [ "N", "Z", "C", "V" ] )
         ftext = ", setting flags"
 
     if( subl is not None and subr is not None ):
-        sumv = subl - subr
-        possible_registers.set( ins.arguments[0].register, sumv,origin="flow_sub" )
-        extext += f" => {sumv}"
-        if( ins.mnemonic == "subs" ):
-            set_flags_result( possible_flags, sumv, sublarg, subl, "ZNC" )
-            # Carry flag: 1 if result exceeds 32 bits
-#            possible_flags.set("C", int( (sumv >> 32) & 1 ))
-            # Overflow flag: 1 if signed overflow
-            possible_flags.set("V", int( ( (subl ^ subr) & (subl ^ sumv) ) & 0x80000000 ))
-            filtered = possible_flags.subset( { "Z","N","C","V" } )
+        subl &= 0xffffffff
+        subr &= 0xffffffff
+        sumv = ( subl - subr ) & 0xffffffff
+        possible_registers.set( dreg, sumv,origin="flow_sub" )
+        extext += f" => {sumv:#0x}"
+        if( base == "subs" ):
+            filtered = arm_set_sub( possible_flags, sumv, subl, subr )
             extext += f"{ftext} to {filtered}"
     else:
-        if( ins.mnemonic == "subs" ):
+        if( base == "subs" ):
             extext += ftext
-        possible_registers.set( ins.arguments[0].register, None )
+        possible_registers.set( dreg, None )
         ins.arguments[0].argspec = ""
 
     ins.add_explanation(extext)
 
     return (possible_registers,possible_flags)
 
+def vt_flow_neg( ins, frame, possible_registers, possible_flags , executes ):
+    # negs r0, r1 is SUB with the left operand forced to 0: 0 - r1
+    to = ins.arguments[0]
+    dreg = arm_reg_name( to.register )
+    base = ins.base_mnemonic
+
+    val,_ = ins.arguments[1].value( possible_registers )
+
+    extext = f"Negate {vdb.asm.format_unknown(val)}, storing it in {to}"
+    ftext = ""
+    if( base == "negs" ):
+        possible_flags.unset( [ "N", "Z", "C", "V" ] )
+        ftext += ", setting flags"
+
+    if( val is not None ):
+        val &= 0xffffffff
+        res = ( 0 - val ) & 0xffffffff
+        possible_registers.set( dreg, res, origin = "flow_neg" )
+        extext += f" => {res:#0x}"
+        if( base == "negs" ):
+            filtered = arm_set_sub( possible_flags, res, 0, val )
+            extext += f"{ftext} to {filtered}"
+    else:
+        possible_registers.set( dreg, None )
+        extext += ftext
+
+    ins.add_explanation(extext)
+    return (possible_registers,possible_flags)
+
+def vt_flow_rsbs( ins, frame, possible_registers, possible_flags , executes ):
+    # rsbs r0, r1, r2: r0 = r2 - r1 (reversed subtract), always sets flags
+    to = ins.arguments[0]
+    dreg = arm_reg_name( to.register )
+    base = ins.base_mnemonic
+
+    left,_  = ins.arguments[1].value( possible_registers )
+    right,_ = ins.arguments[2].value( possible_registers )
+
+    extext = f"Reverse subtract: subtracting {vdb.asm.format_unknown(left)} from {vdb.asm.format_unknown(right,'{}')}, storing it in {to}"
+
+    ftext = ""
+    if( base == "rsbs" ):
+        possible_flags.unset( [ "N", "Z", "C", "V" ] )
+        ftext += ", setting flags"
+
+    if( left is not None and right is not None ):
+        left &= 0xffffffff
+        right &= 0xffffffff
+        res = ( right - left ) & 0xffffffff
+        possible_registers.set( dreg, res, origin = "flow_rsbs" )
+        extext += f" => {res:#0x}{ftext}"
+        if( base == "rsbs" ):
+            filtered = arm_set_sub( possible_flags, res, right, left )
+            extext += f" to {filtered}"
+    else:
+        possible_registers.set( dreg, None )
+        extext += ftext
+
+    ins.add_explanation(extext)
+    return (possible_registers,possible_flags)
+
 def vt_flow_mov( ins, frame, possible_registers, possible_flags , executes ):
     frm = ins.arguments[1]
     to  = ins.arguments[0]
+    dreg = arm_reg_name( to.register )
+    base = ins.base_mnemonic
 
     frmval,_ = frm.value( possible_registers )
-#    possible_registers.dump()
-    possible_registers.set( to.register, frmval, origin = "flow_mov" )
+
+    if( frm.immediate is not None and base == "movt" ):
+        # movt: set the high 16 bits to the immediate, leave the low 16 bits
+        # (of the current value) untouched — an OR with the upper half.
+        existing,_,_ = possible_registers.get( dreg )
+        basev = existing if( existing is not None ) else 0
+        frmval = ( ( basev & 0xffff ) | ( ( frmval & 0xffff ) << 16 ) ) & 0xffffffff
+
+    possible_registers.set( dreg, frmval, origin = "flow_mov" )
+
+    # movs is an alias for "ORR (immediate)"; like all immediate ORRs it
+    # updates N and Z and preserves C and V. Plain mov does not touch flags.
+    if( frmval is not None and base == "movs" ):
+        arm_set_nz( possible_flags, frmval )
 
     if( vdb.asm.asm_explain.value ):
         if( frm.immediate is not None ):
             frmstr=f"{frm}"
-            frmval,_ = frm.value( possible_registers )
             if( frmval is not None ):
                 frmstr=f"{frmval:#0x}"
             ins.add_explanation(f"Move immediate value {frmstr} to register {to}")
