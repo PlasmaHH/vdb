@@ -275,8 +275,8 @@ Instructions in range 0x7fb32fecb162 - 0x7fb32fecb1ad of None
  Ma Address              Offset   Jumps  Mnemonic  Args                S Reference                                                            
     0x00007fb32fecb162   <+18>:   ╭◄     jne       0x7fb32fecb198        raise+72@%=0x7fb32fecb198
                                   │      Unhandled conditional jump: Flag value(s) ZF,0 unknown                                
-    0x00007fb32fecb177   <+39>:   │╭┬►   movslq    %edi,%rdx           ! 
-    0x00007fb32fecb17a   <+42>:   │││    movslq    %esi,%rsi           ! 
+    0x00007fb32fecb177   <+39>:   │╭┬►   movslq    %edi,%rdx             
+    0x00007fb32fecb17a   <+42>:   │││    movslq    %esi,%rsi             
     0x00007fb32fecb18d   <+61>:   │││╭◄  ja        0x7fb32fecb1ad        raise+93@%=0x7fb32fecb1ad
                                   ││││   Unhandled conditional jump: Flag value(s) ZF,0 unknown                                
                                   ││││   Unhandled conditional jump: Flag value(s) ZF,0 unknown                                
@@ -394,29 +394,21 @@ Instructions in range 0x8001214 - 0x8001236 of HAL_MspInit
      0x08001214 8   <+0>:       ddf6      ble.n 0x8001204         X %=0x8001204
                                           Flags unkown, cannot determine execution, acting as if it executes                          
      0x08001216 7   <+2>:       f04f 5324 mov.w r3, #687865856      %=0x29000000, 0x29000000
-     0x0800121a 6   <+6>:       202a      movs  r0, #42           ! %=0x2a, 0x2a
-     0x0800121c 5   <+8>:       2100      movs  r1, #0            ! %=0x0
-     0x0800121e 4   <+10>:      e9c3 0100 strd  r0, r1, [r3]        @0x29000000
-     0x08001222 3   <+14>:      e9c3 0102 strd  r0, r1, [r3, #8]    @0x29000008
-     0x08001226 2   <+18>:      e9c3 0104 strd  r0, r1, [r3, #16]   @0x29000010
-     0x0800122a 1   <+22>:      e9c3 0106 strd  r0, r1, [r3, #24]   @0x29000018
+     0x0800121a 6   <+6>:       202a      movs  r0, #42             %=0x2a, 0x2a
+     0x0800121c 5   <+8>:       2100      movs  r1, #0              %=0x0
+     0x0800121e 4   <+10>:      e9c3 0100 strd  r0, r1, [r3]        %=0x2a,%=0x0,@0x29000000
+     0x08001222 3   <+14>:      e9c3 0102 strd  r0, r1, [r3, #8]    %=0x2a,@0x29000008
+     0x08001226 2   <+18>:      e9c3 0104 strd  r0, r1, [r3, #16]   %=0x2a,@0x29000010
+     0x0800122a 1   <+22>:      e9c3 0106 strd  r0, r1, [r3, #24]   %=0x2a,@0x29000018
   →  0x0800122e 0a  <+26>:   ╭► 4b0a      ldr   r3, [pc, #40]       @0x8001258, (0x8001258 <COM1_MspInit+32>)
      0x08001230 3a  <+28>:   │  681b      ldr   r3, [r3, #0]        
      0x08001232 2a  <+30>:   │  2b01      cmp   r3, #1              %=0x1
      0x08001234 1a  <+32>:   ╰◄ d1fb      bne.n 0x800122e         X %=0x800122e
                                           Unhandled conditional branch: Flag value(s) Z,0 unknown                          
                                           Flags unkown, cannot determine execution, acting as if it executes                          
-     0x08001236     <+34>:      2000      movs  r0, #0            ! %=0x0
+     0x08001236     <+34>:      2000      movs  r0, #0              %=0x0
 The target architecture is set to "i386:x86-64".
 info proc mapping: No current process: you must name one.
 WARNING line='   0x6 <+35>: ff jmpq     *0xa37d60(,%rax,8)' has no targets
-tgt.register='eax'
-tgt.dereference=None
-tgt.register='esi'
-tgt.dereference=None
-tgt.register='eax'
-tgt.dereference=None
-tgt.register='esi'
-tgt.dereference=None
 The target architecture is set to "armv7".
 Exiting vdb...

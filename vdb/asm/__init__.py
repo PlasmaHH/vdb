@@ -2255,6 +2255,11 @@ def configure_arch( arch = None ):
 
     imod = importlib.import_module(f"vdb.asm.{archname}")
     current_arch = imod
+    # The flow vtable is built from current_arch's vt_flow_* handlers and
+    # cached (gen_vtable only runs while it is empty). Clear it on every
+    # architecture switch so handlers of the previous architecture (and the
+    # synthesized-mnemonic cache entries) don't leak across architectures.
+    flow_vtable.clear()
 
     try:
         module = sys.modules[__name__]
