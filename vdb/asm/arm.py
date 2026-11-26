@@ -381,7 +381,10 @@ class instruction( vdb.asm.instruction_base ):
 #            print("self.next = '%s'" % (self.next,) )
 #            print("oargs = '%s'" % (oargs,) )
 #            print("self.args = '%s'" % (self.args,) )
-            self.targets.add( vdb.util.xint(self.args[-1]) )
+            try:
+                self.targets.add( vdb.util.xint(self.args[-1]) )
+            except ValueError:
+                pass
             self.conditional_jump = True
         elif( self.mnemonic in unconditional_jump_mnemonics ):
 #            print("self = '%s'" % (self,) )

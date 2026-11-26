@@ -540,14 +540,21 @@ def vt_flow_jmp( ins, frame, possible_registers, possible_flags , executes ):
     ins.add_explanation("Jumps to the specified target address")
     return ( possible_registers, possible_flags )
 
+def _shift_width( ins ):
+    # operand width in bits; 64 when unknown
+    return ( ins.arguments[1].bitsize or 64 )
+
 def vt_flow_shl( ins, frame, possible_registers, possible_flags , executes ):
     shifts,_ = ins.arguments[0].value( possible_registers )
     tgtv,_ = ins.arguments[1].value( possible_registers )
 
-    if( tgtv is not None ):
-        nv = tgtv << shifts
-        # XXX CF setting is not handled (as it depends on the size of the used register)
+    bs = _shift_width( ins )
+    if( tgtv is not None and shifts is not None ):
+        nv = ( tgtv << shifts ) & ( (1 << bs) - 1 )
+        # CF = last bit shifted out, OF = XOR of top bit and CF (signed only)
+        possible_flags.set( "CF", int( (tgtv >> (bs - shifts)) & 1 ) if 0 < shifts < bs else 0 )
         possible_registers.set( ins.arguments[1].register, nv, origin="flow_shl" )
+        set_flags_result( possible_flags, nv, ins.arguments[1], tgtv )
     ins.add_explanation("Shifts the value in the register left by the specified number of bits")
     return ( possible_registers, possible_flags )
 
@@ -555,12 +562,65 @@ def vt_flow_shr( ins, frame, possible_registers, possible_flags , executes ):
     shifts,_ = ins.arguments[0].value( possible_registers )
     tgtv,_ = ins.arguments[1].value( possible_registers )
 
+    bs = _shift_width( ins )
     if( tgtv is not None and shifts is not None ):
-        nv = tgtv >> shifts
-        # XXX Sign extend?
-        # XXX CF setting is not handled (as it depends on the size of the used register)
+        nv = ( tgtv & ( (1 << bs) - 1 ) ) >> shifts
+        # CF = last bit shifted out
+        possible_flags.set( "CF", int( (tgtv >> (shifts - 1)) & 1 ) if 0 < shifts < bs else 0 )
         possible_registers.set( ins.arguments[1].register, nv, origin="flow_shr" )
+        set_flags_result( possible_flags, nv, ins.arguments[1], tgtv )
     ins.add_explanation("Shifts the value in the register right by the specified number of bits")
+    return ( possible_registers, possible_flags )
+
+def vt_flow_sar( ins, frame, possible_registers, possible_flags , executes ):
+    shifts,_ = ins.arguments[0].value( possible_registers )
+    tgtv,_ = ins.arguments[1].value( possible_registers )
+
+    bs = _shift_width( ins )
+    if( tgtv is not None and shifts is not None ):
+        tgtu = tgtv & ( (1 << bs) - 1 )
+        sgn = tgtu & ( 1 << (bs - 1) )
+        if( shifts >= bs ):
+            nv = ( 1 << bs ) - 1 if sgn else 0
+        elif( sgn ):
+            nv = ( tgtu >> shifts ) | ( ( 1 << bs ) - ( 1 << ( bs - shifts ) ) )
+        else:
+            nv = tgtu >> shifts
+        # CF = last bit shifted out
+        possible_flags.set( "CF", int( (tgtu >> (shifts - 1)) & 1 ) if 0 < shifts < bs else 0 )
+        possible_registers.set( ins.arguments[1].register, nv, origin="flow_sar" )
+        set_flags_result( possible_flags, nv, ins.arguments[1], tgtv )
+    ins.add_explanation("Arithmetic (sign-preserving) shift right by the specified number of bits")
+    return ( possible_registers, possible_flags )
+
+def vt_flow_ror( ins, frame, possible_registers, possible_flags , executes ):
+    shifts,_ = ins.arguments[0].value( possible_registers )
+    tgtv,_ = ins.arguments[1].value( possible_registers )
+
+    bs = _shift_width( ins )
+    if( tgtv is not None and shifts is not None and 0 < shifts < bs ):
+        tgtu = tgtv & ( (1 << bs) - 1 )
+        nv = ( tgtu >> shifts ) | ( tgtu << ( bs - shifts ) )
+        # CF = last bit shifted out (old bit bs-shifts)
+        possible_flags.set( "CF", int( (tgtu >> (bs - shifts)) & 1 ) )
+        possible_registers.set( ins.arguments[1].register, nv, origin="flow_ror" )
+        set_flags_result( possible_flags, nv, ins.arguments[1], tgtv )
+    ins.add_explanation("Rotates the value in the register right by the specified number of bits")
+    return ( possible_registers, possible_flags )
+
+def vt_flow_rol( ins, frame, possible_registers, possible_flags , executes ):
+    shifts,_ = ins.arguments[0].value( possible_registers )
+    tgtv,_ = ins.arguments[1].value( possible_registers )
+
+    bs = _shift_width( ins )
+    if( tgtv is not None and shifts is not None and 0 < shifts < bs ):
+        tgtu = tgtv & ( (1 << bs) - 1 )
+        nv = ( tgtu << shifts ) | ( tgtu >> ( bs - shifts ) )
+        # CF = last bit shifted out (old bit shifts)
+        possible_flags.set( "CF", int( (tgtu >> shifts) & 1 ) )
+        possible_registers.set( ins.arguments[1].register, nv, origin="flow_rol" )
+        set_flags_result( possible_flags, nv, ins.arguments[1], tgtv )
+    ins.add_explanation("Rotates the value in the register left by the specified number of bits")
     return ( possible_registers, possible_flags )
 
 
@@ -731,9 +791,30 @@ def vt_flow_and( ins, frame, possible_registers, possible_flags , executes ):
     ins.add_explanation("Performs a bitwise AND operation on the values")
     return ( possible_registers, possible_flags )
 
+def vt_flow_or( ins, frame, possible_registers, possible_flags , executes ):
+    args = ins.arguments
+
+    # We only do it when not writing to memory
+    possible_flags.unset( [ "SF","ZF","AF","PF"] )
+    if( not args[1].dereference ):
+        v0,_ = args[0].value( possible_registers )
+        v1,_ = args[1].value( possible_registers )
+        if( v0 is not None and v1 is not None ):
+            t = v0 | v1
+            possible_registers.set( args[1].register, t ,origin="flow_or")
+            set_flags_result( possible_flags,t,args[1],v1)
+        else: # no idea about the outcome, don't set it
+            possible_registers.set( args[1].register, None )
+
+    possible_flags.set("OF",0)
+    possible_flags.set("CF",0)
+    ins.add_explanation("Performs a bitwise OR operation on the values")
+    return ( possible_registers, possible_flags )
+
 def _vt_flow_cmovcc( flags, ins, frame, possible_registers, possible_flags ):
     tgt = ins.arguments[1]
-    src = ins.arguments[1]
+    # AT&T: src is arguments[0], dest is arguments[1] (cmovcc src,dest)
+    src = ins.arguments[0]
     src_val,_,_ = possible_registers.get( src.register )
     extrastring = ""
     msgstring = ""

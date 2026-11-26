@@ -64,6 +64,12 @@ class Command:
 class error(Exception):
     pass
 
+class MemoryError(error):
+    pass
+
+# list that gdb.user code may append printers to
+pretty_printers = []
+
 COMMAND_DATA = 0
 COMPLETE_EXPRESSION = 0
 PARAM_BOOLEAN = 0
@@ -80,14 +86,13 @@ class mock_event:
     def connect( a ):
         pass
 
-class events:
-    new_objfile = mock_event
-    new_thread = mock_event
-    stop = mock_event
-    before_prompt = mock_event
-    memory_changed = mock_event
-    inferior_call = mock_event
-    new_inferior = mock_event
+class _mock_events:
+    # gdb has a long list of event types; return a mock event for any attribute so
+    # modules can connect to whatever they want without this list being maintained
+    def __getattr__( self, name ):
+        return mock_event
+
+events = _mock_events()
 
 class mock_type:
 
@@ -141,11 +146,39 @@ class Architecture:
         return "x86"
 
 class Inferior:
+    # simple seedable byte store shared across all instances, used by memory.read()
+    mem = {}
+
+    def __init__( self ):
+        pass
+
+    @classmethod
+    def set_memory( cls, addr, data ):
+        b = bytes(data)
+        for i,c in enumerate(b):
+            cls.mem[int(addr)+i] = c
+
+    @classmethod
+    def clear_memory( cls ):
+        cls.mem = {}
+
     def architecture( self ):
         return Architecture()
 
+    def read_memory( self, addr, count ):
+        out = bytearray(count)
+        for i in range(count):
+            if int(addr)+i not in Inferior.mem:
+                raise error(f"memory read failed at {int(addr)+i:#0x}")
+            out[i] = Inferior.mem[int(addr)+i]
+        return memoryview(bytes(out))
+
 def selected_inferior( ):
     return Inferior()
+
+# instruction recording is off in the mock
+def current_recording( ):
+    return None
 
 class Value:
     def __init__( self, x ):
@@ -157,6 +190,12 @@ evaldict = {
 def parse_and_eval( s ):
     print("s = '%s'" % s )
     return evaldict.get(s,0)
+
+def format_address( addr ):
+    return "0x{:x}".format(int(addr))
+
+def lookup_symbol( name ):
+    return [None]
 
 def string_to_argv( arg ):
     argv=shlex.split(arg)

@@ -571,4 +571,7 @@ def main( ):
 if __name__ == '__main__':
     main()
 
+# For the pc trace feature, figure out a performant way to get the next instruction after a branch so we can do some
+# "30% true, 40% false, 30% unknown" thing.
+
 # vim: tabstop=4 shiftwidth=4 expandtab ft=python

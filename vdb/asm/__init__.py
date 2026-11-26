@@ -4042,5 +4042,13 @@ if __name__ == "__main__":
 # Testing: Create a functiont that single steps and then lets it predict the next registers and flags and then compares
 # to the self calculated ones
 
+# XXX What about: display every register in a different color, but change that color as soon as the register is written.
+# This might help users to follow it more. We could implement that by having a version counter in the possible registers
+# map, and then use that version counter as the modulo index of a configurable colour list. Instructions then control
+# how that value changes, a mov from somewhere would change it, but add r0,#4 would not. Unknown states should be an
+# extra colour. If a register just gets copied into another, it gets a "derived" marker, like an underscore but keeps
+# its colour. We also have overline for that, and the combination. If the state is unknown because the previous one
+# clobbered it (e.g. for function calls) then we should make it grey underline.
+
 
 # vim: tabstop=4 shiftwidth=4 expandtab ft=python

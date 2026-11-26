@@ -187,8 +187,20 @@ def compile( fn ):
 
 def run_binary( binary, cmds ):
     cmdsx = [ "set confirm off", "dash null log", None ] + cmds + [ "q" ]
-    gdb="/home/plasmahh/opt/bin/gdb"
-    gdb = shutil.which("gdb")
+    # GDB selection:
+    #   1. VDB_GDB environment variable wins (explicit override)
+    #   2. /home/lbt/opt/bin/gdb (gdb 19 git build; the mock and several vdb
+    #      features need >= 12, the va test needs a working python2-in-gdb)
+    #   3. first "gdb" on the PATH (falls back to the system gdb)
+    gdb=os.environ.get("VDB_GDB", None)
+    if( gdb is None or not os.path.exists(gdb) ):
+        candidates = [ "/home/lbt/opt/bin/gdb" ]
+        for c in candidates:
+            if( os.path.exists(c) ):
+                gdb=c
+                break
+    if( gdb is None or not os.path.exists(gdb) ):
+        gdb = shutil.which("gdb")
     if( binary is not None ):
         cmdlist = [ gdb, binary ]
     else:
