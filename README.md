@@ -175,7 +175,10 @@ This module provides a coloured hexdump of raw memory, possibly annotated in var
 [You can find detailed information about this module here](doc/HEXDUMP.md)
 ## asm
 This is a disassembler module. It allows a bit better control over the disassembled output, adds a bit of colour and can
-optionally try to create a basic block flow graph, even in a lot of cases being able to figure out jump tables.
+optionally try to create a basic block flow graph, even in a lot of cases being able to figure out jump tables. The
+structured operand information used for flow simulation comes from a capstone decode of the instruction bytes by
+default (`vdb-asm-capstone`, falls back to parsing gdb's text per-instruction if a decode fails); the displayed output
+remains gdb's own text.
 
 ![](doc/img/disassemble.png)
 ![](doc/img/dis.dot.png)

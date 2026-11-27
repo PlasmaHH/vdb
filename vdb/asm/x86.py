@@ -178,8 +178,9 @@ class instruction( vdb.asm.instruction_base ):
 
     # line: the assembler text line
     # m: the match of the linere regular expression
-    def __init__( self, line, m, oldins, function_range ):
+    def __init__( self, line, m, oldins, function_range, cs = None ):
         super().__init__()
+        self.cs = cs
         self.parse(line,m,oldins)
 
     jmpre = re.compile(r"^\*(0x[0-9a-fA-F]*)\(.*")
@@ -260,6 +261,8 @@ class instruction( vdb.asm.instruction_base ):
                 self.arguments.append( asm_arg(False,a) )
             if( len(self.arguments) > 0 ):
                 self.arguments[-1].target = True
+
+        self._apply_capstone( )
 
         if( self.mnemonic in return_mnemonics ):
             self.return_ = True
@@ -390,6 +393,40 @@ class instruction( vdb.asm.instruction_base ):
             self.previous = oldins
         oldins = self
         return self
+
+    def _apply_capstone( self ):
+        # When a capstone decode of this line is available, use its
+        # structured operands where the text parser is fragile (regs, imms).
+        # Display and dispatch always come from the gdb text (self.line,
+        # self.mnemonic) — never from capstone. Any mismatch logs, never raises.
+        cs = self.cs
+        if( cs is None or cs.operands is None ):
+            return
+        import capstone
+        lvl = 2 if vdb.asm.capstone_debug.value else 4
+        if( len(self.bytes) != cs.size ):
+            vdb.log(f"capstone: {self.mnemonic} @ {self.address:#x}: text bytes {len(self.bytes)} != capstone size {cs.size}",level=lvl)
+        # gdb drops the size suffix (mov vs movq), capstone keeps it
+        if( self.mnemonic != cs.mnemonic and self.mnemonic.rstrip("qbwl") != cs.mnemonic.rstrip("qbwl") ):
+            vdb.log(f"capstone: {self.mnemonic} @ {self.address:#x}: text mnemonic '{self.mnemonic}' != capstone '{cs.mnemonic}'",level=lvl)
+        if( len(cs.operands) != len(self.arguments) ):
+            vdb.log(f"capstone: {self.mnemonic} @ {self.address:#x}: {len(cs.operands)} operands != {len(self.arguments)} text args, keeping text parsing",level=lvl)
+            return
+        for arg, op in zip( self.arguments, cs.operands ):
+            try:
+                if( op.type == capstone.CS_OP_REG ):
+                    arg.register = cs.reg_name( op.reg )
+                elif( op.type == capstone.CS_OP_IMM ):
+                    arg.immediate = int( op.imm )
+                    arg.immediate_hex = False
+                # MEM: the text parser already fills base/index/scale/disp
+                # in the same convention capstone uses; the sim only
+                # consumes register+offset — keep the text-parsed fields.
+            except Exception:
+                vdb.log(f"capstone: {self.mnemonic} @ {self.address:#x}: operand overwrite failed, keeping text parsing for it",level=lvl)
+                continue
+            arg._bitsize = vdb.register.register_size( arg.register )
+
 
 bit_counts = bytes(bin(x).count("1") for x in range(256))
 # for the "according to the result" flags

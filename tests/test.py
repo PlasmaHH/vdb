@@ -389,7 +389,10 @@ tests = [
                 "enabled" : False
             },
             {
-                "name" : "mock disassemble",
+                # capstone ON (the default since the capstone integration):
+                # structured operand info comes from capstone, gdb text stays
+                # the display/mnemonic source. Output must stay byte-identical.
+                "name" : "mock disassemble (capstone)",
                 "commands" : [ None,
                     "set  architecture i386:x86-64",
                     "python vdb.arch.gather_info()",
@@ -408,6 +411,37 @@ tests = [
                     "dis/f mock10.txt",
                     ],
                 "hash" : "f3b0222bf815ec12765f06a1fa14c646",
+                "expect" : "mock_disassemble.exp",
+                "enabled" : True,
+                "memory" : {
+                            0x7fb330236e33 : [ 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88 ],
+                            }
+            },
+            {
+                # Pins the legacy text-only parsing path (vdb-asm-capstone off).
+                # If the old parsers ever get removed, this is the test that
+                # must fail loudly.
+                "name" : "mock disassemble (legacy text parsing)",
+                "commands" : [
+                    # before the first marker so its "Set ..." output is discarded:
+                    "set vdb-asm-capstone off",
+                    None,
+                    "set  architecture i386:x86-64",
+                    "python vdb.arch.gather_info()",
+                    "dis/f mock0.txt",
+                    "dis/f mock1.txt",
+                    "dis/f mock2.txt",
+                    "dis/f mock3.txt",
+                    "dis/f mock4.txt",
+                    "dis/f mock5.txt",
+                    "dis/f mock6.txt",
+                    "dis/f mock7.txt",
+                    "dis/f mock8.txt",
+                    "dis/f mock9.txt",
+                    "set  architecture armv7",
+                    "python vdb.arch.gather_info()",
+                    "dis/f mock10.txt",
+                    ],
                 "expect" : "mock_disassemble.exp",
                 "enabled" : True,
                 "memory" : {

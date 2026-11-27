@@ -80,6 +80,26 @@ Per default the instructions are sorted by address. You can disable that by sett
 them appear in the order gdb produces them, which will however break jump arrows in case you have functions in multiple
 chunks and reverse order.
 
+### Operand information (capstone)
+
+The structured operand information that vdb uses for flow simulation (register values, flags, variable recovery) is
+by default taken from a **capstone** decode of the instruction bytes instead of parsing gdb's text. The rendered
+output itself is still gdb's own text — vdb colorizes and enhances what gdb produced, and the mnemonic used for
+dispatch is still gdb's spelling, so neither gdb version differences nor missing capstone support for an instruction
+can change what you see or break the simulation dispatch.
+
+* `vdb-asm-capstone` (default `True`) — when `True`, the per-instruction operand structure (registers, immediates,
+  memory operands) is filled from the capstone decode of the instruction's bytes. If capstone cannot decode a
+  particular instruction, or the operand count doesn't match, that single instruction transparently falls back to
+  the traditional text parsing of gdb's output. When `False`, the legacy text-only parsing is used for everything
+  (the previous behaviour).
+* `vdb-asm-capstone-debug` (default `False`) — raise the log level of the cross-checks between the text parsing and
+  the capstone decode (mismatched byte lengths, mnemonics, or operand counts) so discrepancies are visible in the
+  console.
+
+This requires the `capstone` package (it is listed in `requirements.txt`). If it is not installed, vdb logs a
+warning once and falls back to the text-only parsing.
+
 ### `dis/<context>`
 This limits the displayed disassembly to the context of the passed amount of lines around the `$rip` marker. Should
 there be no such marker, this has no special effect. Note that the whole disassembly will be generated, filtered, and

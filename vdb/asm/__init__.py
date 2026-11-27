@@ -159,6 +159,8 @@ dot_fonts          = vdb.config.parameter("vdb-asm-font-dot", "Inconsolata,Sourc
 
 callgrind_events   = vdb.config.parameter("vdb-asm-callgrind-events", "Ir,CEst", gdb_type = vdb.config.PARAM_ARRAY )
 callgrind_jumps    = vdb.config.parameter("vdb-asm-callgrind-show-jumps", True )
+use_capstone       = vdb.config.parameter("vdb-asm-capstone", True, docstring = "use capstone for structured operand info (gdb text stays display/mnemonic source)")
+capstone_debug     = vdb.config.parameter("vdb-asm-capstone-debug", False, docstring = "verbose capstone cross-check logging")
 header_repeat      = vdb.config.parameter("vdb-asm-header-repeat", 50 )
 direct_output      = vdb.config.parameter("vdb-asm-direct-output", True )
 gv_limit           = vdb.config.parameter("vdb-asm-variable-expansion-limit", 3 )
@@ -800,6 +802,7 @@ class instruction_base( abc.ABC ):
         self.last_seen_registers = None # last time this was marked with real registers
         self.last_executed = None
         self.conditional = None
+        self.cs = None                   # capstone cs_insn for this instruction (None = text-parsed only)
 
 
     # This is for ARM like archs where conditional execution is standard
@@ -836,6 +839,12 @@ class instruction_base( abc.ABC ):
         self.address = vdb.util.xint(addr)
 
         return tokens
+
+    def text_size( self ):
+        # Number of raw bytes this instruction's text byte-column represents.
+        # x86 shows one byte per token (default). Architectures whose byte
+        # column uses multi-byte tokens override this.
+        return len( self.bytes )
 
     def color_mnemonic( self ):
         if( len(color_mnemonic.value) > 0 ):
@@ -2387,6 +2396,102 @@ def fix_marker( ls, alt = None, frame = None, do_flow = True ):
 
 parse_cache = {}
 
+capstone_instances = {}
+
+def capstone_for_arch( archname, syntax ):
+    # Lazy-imported, cached capstone decoder for (arch, syntax).
+    # Returns a capstone.Cs or None if capstone is unavailable.
+    key = (archname, syntax)
+    if( key in capstone_instances ):
+        return capstone_instances[key]
+
+    ret = None
+    try:
+        import capstone
+        if( archname == "arm" ):
+            cs = capstone.Cs( capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB )
+        else:
+            mode = capstone.CS_MODE_64 if( vdb.arch.pointer_size == 64 ) else capstone.CS_MODE_32
+            cs = capstone.Cs( capstone.CS_ARCH_X86, mode )
+        cs.syntax = syntax
+        cs.detail = True
+        ret = cs
+    except Exception:
+        vdb.log(f"capstone unavailable for {archname}, using text parsing only",level=3)
+    capstone_instances[key] = ret
+    return ret
+
+def capstone_syntax( ):
+    # Match gdb's disassembly flavor where possible. Under the mock gdb
+    # (and any error) fall back to AT&T, which is what the text parsers expect.
+    try:
+        import capstone
+    except Exception:
+        return None
+    try:
+        flavor = gdb.execute("show disassemble-flavor", False, True)
+        if( "intel" in flavor.lower() ):
+            return capstone.CS_OPT_SYNTAX_INTEL
+    except Exception:
+        pass
+    return capstone.CS_OPT_SYNTAX_ATT
+
+def build_cs_map( dis_text ):
+    # Decode the gdb disassembly text with capstone and return {address: cs_insn}.
+    # Each line is decoded from its own byte column: the first decoded insn
+    # must land exactly on the line's address, otherwise nothing from that
+    # line is trusted. Decoding per line (instead of merged blobs) avoids
+    # misalignment when a 32-bit insn spans a gdb dump-section boundary.
+    linere = re.compile(r"^(=>)*\s*(0x[0-9a-f]*)(\s*<\+([0-9]*)>:)*\s*([^<]*)(<[^+]*(.*)>)*")
+    try:
+        import capstone
+    except Exception:
+        return {}
+    ret = {}
+
+    archname = vdb.arch.short_name( vdb.arch.name() )
+    cs = capstone_for_arch( archname, capstone_syntax() )
+    if( cs is None ):
+        return ret
+
+    for line in dis_text.splitlines():
+        m = re.search(linere,line)
+        if( m is None ):
+            continue
+        try:
+            addr = int(m.group(2),16)
+        except ValueError:
+            continue
+        # Byte column: consecutive 2- or 4-hex-digit tokens (x86 = 1-byte
+        # words in natural order, arm = 2-byte words each shown with its
+        # two bytes swapped relative to the binary).
+        tokens = []
+        for tok in m.group(5).strip().split():
+            if( instruction_base.bytere.match(tok) or instruction_base.bytere2.match(tok) ):
+                tokens.append(tok)
+            else:
+                break
+        # x86: one byte per token. arm: two bytes per token (thumb-1 = one
+        # token, thumb-2 = two). Odd byte counts are legal, so there is no
+        # parity constraint — the dec[0].address check below is the guard.
+        if( len(tokens) == 0 ):
+            continue
+        if( archname == "arm" ):
+            data = b"".join( bytes.fromhex(tok)[::-1] for tok in tokens )
+        else:
+            data = bytes.fromhex("".join(tokens))
+        try:
+            dec = list(cs.disasm( data, addr ))
+        except Exception:
+            vdb.log(f"capstone: decode error at {addr:#0x}, skipping line",level=4)
+            continue
+        if( len(dec) == 0 or dec[0].address != addr ):
+            vdb.log(f"capstone: decode of {addr:#0x} does not start at {addr:#0x}, skipping line",level=4)
+            continue
+        for insn in dec:
+            ret[insn.address] = insn
+    return ret
+
 def split_args( in_args : str ) -> list[str]:
 #    vdb.util.bark() # print("BARK")
 #    print("in_args = '%s'" % (in_args,) )
@@ -2975,6 +3080,13 @@ def parse_from_gdb( arg, fakedata = None, arch = None, fakeframe = None, cached 
         print("\r",end="",flush=True)
     else:
         dis = fakedata
+
+    csmap = {}
+    if( use_capstone.value ):
+        try:
+            csmap = build_cs_map( dis )
+        except Exception:
+            vdb.log("capstone map build failed, falling back to text parsing only",level=3)
 #    linere = re.compile("^(=>)*\s*(0x[0-9a-f]*)\s*<\+([0-9]*)>:\s*([^<]*)(<[^+]*(.*)>)*")
     linere = re.compile(r"^(=>)*\s*(0x[0-9a-f]*)(\s*<\+([0-9]*)>:)*\s*([^<]*)(<[^+]*(.*)>)*")
     funcre = re.compile("for function (.*):")
@@ -3027,7 +3139,8 @@ def parse_from_gdb( arg, fakedata = None, arch = None, fakeframe = None, cached 
 
         ins = None
         if( m ):
-            ins = current_arch.instruction( line, m, oldins, (ret.start,ret.end) )
+            cs = csmap.get( vdb.util.xint(m.group(2)) )
+            ins = current_arch.instruction( line, m, oldins, (ret.start,ret.end), cs )
 
         if ins is not None :
             if( ins.marked ):

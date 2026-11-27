@@ -257,8 +257,9 @@ class instruction( vdb.asm.instruction_base ):
     class_cache = {}
     last_cmp_immediate = 1
 
-    def __init__( self, line, m, oldins, function_range ):
+    def __init__( self, line, m, oldins, function_range, cs = None ):
         super().__init__()
+        self.cs = cs
         self.parse(line,m,oldins, function_range)
 
     def executes( self, flags ):
@@ -485,7 +486,60 @@ class instruction( vdb.asm.instruction_base ):
         if( self.conditional_suffix is not None ):
             self.conditional = True
 #            self.add_extra(f"COND: {self.conditional_suffix}",static=True)
+
+        # Must run after every parse-stage read of the text args (jump
+        # targets, last_cmp_immediate, list handling) — capstone only
+        # refines register/immediate values for the simulation.
+        self._apply_capstone( )
         return self
+
+    def text_size( self ):
+        # ARM shows 2-byte words in the byte column (thumb-1 = one word,
+        # thumb-2 = two), so the raw byte count is 2x the token count.
+        return 2 * len( self.bytes )
+
+    def _apply_capstone( self ):
+        # When a capstone decode of this line is available, use its
+        # structured operands where the text parser left a field empty.
+        # Display and dispatch always come from the gdb text (self.line,
+        # self.mnemonic) — never from capstone. Where the text parser and
+        # capstone disagree on a value, the text (what the user sees) wins
+        # and the mismatch is logged, never raised. This also protects the
+        # hand-crafted mock disassembly data from decoder divergence.
+        cs = self.cs
+        if( cs is None or cs.operands is None ):
+            return
+        import capstone
+        lvl = 2 if vdb.asm.capstone_debug.value else 4
+        if( self.text_size() != cs.size ):
+            vdb.log(f"capstone: {self.mnemonic} @ {self.address:#x}: text bytes {len(self.bytes)} != capstone size {cs.size}",level=lvl)
+        # gdb drops suffixes (movs.w vs movw), capstone keeps its own
+        if( self.mnemonic != cs.mnemonic and self.base_mnemonic != cs.mnemonic ):
+            vdb.log(f"capstone: {self.mnemonic} @ {self.address:#x}: text mnemonic '{self.mnemonic}' != capstone '{cs.mnemonic}'",level=lvl)
+        if( len(cs.operands) != len(self.arguments) ):
+            vdb.log(f"capstone: {self.mnemonic} @ {self.address:#x}: {len(cs.operands)} operands != {len(self.arguments)} text args, keeping text parsing",level=lvl)
+            return
+        for arg, op in zip( self.arguments, cs.operands ):
+            try:
+                if( op.type == capstone.CS_OP_REG ):
+                    rname = cs.reg_name( op.reg )
+                    if( arg.register is not None and arg.register != rname ):
+                        vdb.log(f"capstone: {self.mnemonic} @ {self.address:#x}: text register '{arg.register}' != capstone '{rname}', keeping text",level=lvl)
+                    else:
+                        arg.register = rname
+                elif( op.type == capstone.CS_OP_IMM ):
+                    imm = int( op.imm )
+                    if( arg.immediate is not None and arg.immediate != imm ):
+                        vdb.log(f"capstone: {self.mnemonic} @ {self.address:#x}: text immediate {arg.immediate:#x} != capstone {imm:#x}, keeping text",level=lvl)
+                    else:
+                        arg.immediate = imm
+                        arg.immediate_hex = False
+                # MEM: the text parser fills base/offset in the same fields
+                # the sim consumes — keep the text-parsed fields.
+            except Exception:
+                vdb.log(f"capstone: {self.mnemonic} @ {self.address:#x}: operand overwrite failed, keeping text parsing for it",level=lvl)
+                continue
+            arg._bitsize = vdb.register.register_size( arg.register )
 
 # for the "according to the result" flags
 def set_flags_result( flag_set, result, arg = None, val = None, flagset = "ZNVC" ):
