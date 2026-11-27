@@ -172,7 +172,13 @@ class asm_arg(vdb.asm.asm_arg_base):
                 self.immediate = vdb.util.xint(arg[1:])
                 self.immediate_hex = True
             else:
-                self.immediate = int(arg[1:])
+                # float literals ("#0.0" from vmov.s — real ARM binaries):
+                # keep the value so the _check() reassembly round-trips; the
+                # flow simulation just cannot do float ops on it
+                try:
+                    self.immediate = int(arg[1:])
+                except ValueError:
+                    self.immediate = float(arg[1:])
         elif( arg.startswith("[") and arg.endswith("]")):
             arg = arg[1:-1]
 #            print(f"{arg=}")
@@ -407,16 +413,21 @@ class instruction( vdb.asm.instruction_base ):
                     else:
                         ctyp = "unsigned char"
                         csz  = 1
-                    tbllen = int(instruction.last_cmp_immediate)
+                    # last_cmp_immediate is None when no comparable cmp with
+                    # an immediate precedes this (or in a static parse);
+                    # int(None) is a TypeError the except clause below does
+                    # not catch
+                    if( instruction.last_cmp_immediate is not None ):
+                        tbllen = int(instruction.last_cmp_immediate)
 #                    print("tbllen = '%s'" % (tbllen,) )
 #                    print("self.address = '%s'" % (self.address,) )
-                    for i in range(0,tbllen):
-                        gexp = f"{self.address} +4+ *({ctyp}*)({self.address}+4+{csz}*{i})*2"
+                        for i in range(0,tbllen):
+                            gexp = f"{self.address} +4+ *({ctyp}*)({self.address}+4+{csz}*{i})*2"
 #                        print("gexp = '%s'" % (gexp,) )
 #                        gdb.execute(f"p *({ctyp}*)({self.address}+4+{csz}*{i})*2")
-                        gexp = gdb.parse_and_eval( gexp )
+                            gexp = gdb.parse_and_eval( gexp )
 #                        print("gexp = '%x'" % (gexp,) )
-                        self.targets.add( int(gexp) )
+                            self.targets.add( int(gexp) )
 #                        print("self = '%s'" % (self,) )
 
         # Try to find possible return equivalents
