@@ -473,7 +473,9 @@ class register_set:
 
         try:
             self.values[name] = ( int(value), origin )
-        except gdb.error:
+        except (gdb.error, ValueError, TypeError):
+            # value could not be turned into an int (unreadable memory, a raw
+            # memory object, ...): treat it as unknown rather than crashing
             pass
 
 
@@ -678,13 +680,22 @@ class asm_arg_base( ):
                             castto = "I"
                     if( dval is not None ):
 #                        print("dval = '%s'" % (dval,) )
-#                        print("dval.hex() = '%s'" % (dval.hex(),) )
-#                        print("dval.nbytes = '%s'" % (dval.nbytes,) )
-#                        print("dval.itemsize = '%s'" % (dval.itemsize,) )
 #                        print("type(dval) = '%s'" % (type(dval),) )
 #                        print("castto = '%s'" % (castto,) )
 #                        dval = dval.cast(castto)[0]
                         dval = dval.cast(castto)
+                        # cast() can be a no-op (e.g. on a gdb.MemoryObject or
+                        # our MemoryStack), leaving something int() cannot
+                        # convert (ValueError in register_set.set). Normalize
+                        # to an int (little-endian); if that fails treat the
+                        # value as unknown instead of crashing.
+                        try:
+                            dval = int( dval )
+                        except (ValueError, TypeError):
+                            try:
+                                dval = int.from_bytes( bytes( dval ), "little" )
+                            except (ValueError, TypeError):
+                                dval = None
                     return self._fixup_values( dval, val )
             return self._fixup_values( val, None )
 
