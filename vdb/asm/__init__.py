@@ -604,6 +604,12 @@ class asm_arg_base( ):
     def _fixup_value( self, val ):
         if( val is None ):
             return val
+        if( not isinstance(val,int) ):
+            # Non-integer operand values (e.g. float immediates like
+            # "#0.0" on vcmpe.f32) cannot be simulated — pass through
+            # so the value() consumers treat them as "no integer value"
+            # instead of crashing on int-only arithmetic below
+            return val
         if( isinstance(val,memoryview) ):
             val = int.from_bytes(val.tobytes(),"little") # any more efficient way?
         while( val < 0 ):
@@ -683,6 +689,10 @@ class asm_arg_base( ):
             return self._fixup_values( val, None )
 
         if( self.immediate is not None ):
+            if( not isinstance(self.immediate,int) ):
+                # Float immediate (vcmpe.f32 s0, #0.0) — cannot be
+                # simulated, act like an unknown value
+                return self._fixup_values( None, None )
             return self._fixup_values( self.immediate + prefixval, None )
 
         if( self.jmp_target is not None ):

@@ -404,6 +404,10 @@ class instruction( vdb.asm.instruction_base ):
             self.unconditional_jump = True
         elif( self.mnemonic in ["tbb","tbh"] ): # arm jump table stuff
 #            print("ARM TBB/TBH DETECTED")
+            # The jump-table read below can hit MemoryError (table not in
+            # memory, e.g. static disassembly / mocked targets) as well as
+            # ValueError from the immediate — swallow both, the targets are
+            # just best-effort
             try:
                 # TODO Check how to support other registers (would probably require rewriting targets)
                 if( self.arguments[0].register == "pc" ):
@@ -432,7 +436,7 @@ class instruction( vdb.asm.instruction_base ):
 
         # Try to find possible return equivalents
 
-            except ValueError:
+            except (ValueError, gdb.error):
                 pass
         elif( self.mnemonic.startswith("cmp") ):
             instruction.last_cmp_immediate = self.arguments[1].immediate
@@ -540,9 +544,12 @@ class instruction( vdb.asm.instruction_base ):
                         arg.register = rname
                 elif( op.type == capstone.CS_OP_IMM ):
                     imm = int( op.imm )
-                    if( arg.immediate is not None and arg.immediate != imm ):
+                    # Text parser may have a non-int immediate (e.g. float
+                    # "#0.0" on vcmpe.f32) — keep it, do not turn it into
+                    # capstone's int representation
+                    if( isinstance(arg.immediate,int) and arg.immediate != imm ):
                         vdb.log(f"capstone: {self.mnemonic} @ {self.address:#x}: text immediate {arg.immediate:#x} != capstone {imm:#x}, keeping text",level=lvl)
-                    else:
+                    elif( arg.immediate is None ):
                         arg.immediate = imm
                         arg.immediate_hex = False
                 # MEM: the text parser fills base/offset in the same fields

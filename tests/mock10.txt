@@ -12,4 +12,12 @@ Dump of assembler code for function HAL_MspInit:
    0x08001232 <+30>:    2b01            cmp     r3, #1
    0x08001234 <+32>:    d1fb            bne.n   0x800122e <HAL_MspInit+26>
    0x08001236 <+34>:    2000            movs    r0, #0
+   0x08001238 <+36>:    e8df f013       tbh     [pc, r3, lsl #1]
+   0x0800123c <+40>:    ee00 0a10       vmov    s0, r0
+   0x08001240 <+44>:    ebc1 0002       rsb.w   r0, r1, r2
+   0x08001244 <+48>:    ea6f 0102       mvn.w   r1, r2
+   0x08001248 <+52>:    fab3 f283       clz     r2, r3
+   0x0800124c <+56>:    c40f            stmia   r4!, {r0, r1, r2, r3}
+   0x0800124e <+58>:    eb45 0406       adc.w   r4, r5, r6
+   0x08001250 <+60>:    eeb5 0ac0       vcmpe.f32 s0, #0.0
 
