@@ -497,7 +497,7 @@ def vt_flow_set( ins, frame, possible_registers, possible_flags , executes ):
     # dest is a sub-register (e.g. setb %al): the CPU writes only that byte,
     # the upper bytes keep their value — merge into the tracked parent
     parent = None
-    for r in reg_alts( dreg ):
+    for r in vdb.asm.reg_alts( dreg ):
         if( r == dreg or vdb.register.register_size( r ) != 64 ):
             continue
         parent = r
