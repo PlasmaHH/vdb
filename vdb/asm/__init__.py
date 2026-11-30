@@ -80,9 +80,13 @@ pre_colors_dot = [
 @vdb.event.executable_changed()
 def invalidate_cache( c ):
     global parse_cache
+    global seen_register_cache
     if( len(parse_cache) ):
         vdb.log("Invalidating disassembler parse cache",level=4)
     parse_cache = {}
+    if( len(seen_register_cache) ):
+        vdb.log("Invalidating seen-register cache",level=4)
+    seen_register_cache = {}
 
 bp_marker = vdb.config.parameter("vdb-asm-breakpoint-marker", "⬤" )
 bp_marker_disabled = vdb.config.parameter("vdb-asm-breakpoint-disabled-marker", "◯" )
@@ -161,6 +165,8 @@ callgrind_events   = vdb.config.parameter("vdb-asm-callgrind-events", "Ir,CEst",
 callgrind_jumps    = vdb.config.parameter("vdb-asm-callgrind-show-jumps", True )
 use_capstone       = vdb.config.parameter("vdb-asm-capstone", True, docstring = "use capstone for structured operand info (gdb text stays display/mnemonic source)")
 capstone_debug     = vdb.config.parameter("vdb-asm-capstone-debug", False, docstring = "verbose capstone cross-check logging")
+flow_reseed        = vdb.config.parameter("vdb-asm-flow-reseed", True, docstring = "re-run the register flow whenever the marker (PC) moved, so the annotations are re-seeded from the current real registers (the parsed listing is kept, only the simulation is redone)")
+seen_registers     = vdb.config.parameter("vdb-asm-seen-registers", False, docstring = "keep the real register values seen at every stopped PC and seed the register flow from them (single-stepping mode; implies flow-reseed)")
 header_repeat      = vdb.config.parameter("vdb-asm-header-repeat", 50 )
 direct_output      = vdb.config.parameter("vdb-asm-direct-output", True )
 gv_limit           = vdb.config.parameter("vdb-asm-variable-expansion-limit", 3 )
@@ -1028,6 +1034,11 @@ class listing( ):
         self.maxargs = 0
         self.start = 2**64
         self.end = 0
+        # Address of the instruction marked as "next to be executed" at the
+        # time the last register flow ran. Used by vdb-asm-flow-reseed to
+        # detect that the user moved to a different spot and the simulation
+        # should re-seed from the current real registers.
+        self.last_marker_addr = None
         self.finished = False
         self.current_branch = 0
         self.bt_q = []
@@ -2417,6 +2428,26 @@ def fix_marker( ls, alt = None, frame = None, do_flow = True ):
 
 parse_cache = {}
 
+# Real register values seen at stopped PCs, keyed by listing key (function)
+# then instruction address. Used by vdb-asm-seen-registers to reseed the
+# register flow at points we know for certain the program passed with these
+# values (single-stepping mode). Entries are consumed when the flow reaches
+# them, since values change again on the next loop pass.
+seen_register_cache = {}
+seen_register_cache_limit = 256
+
+def record_seen_registers( key, address, registers ):
+    if( not seen_registers.value or address is None or registers.empty() ):
+        return
+    store = seen_register_cache.get(key, None)
+    if( store is None ):
+        if( len(seen_register_cache) >= seen_register_cache_limit ):
+            seen_register_cache.pop(next(iter(seen_register_cache)), None)
+        store = {}
+        seen_register_cache[key] = store
+    store[address] = registers.clone()
+
+
 capstone_instances = {}
 
 def capstone_for_arch( archname, syntax ):
@@ -3070,9 +3101,37 @@ def parse_from_gdb( arg, fakedata = None, arch = None, fakeframe = None, cached 
             frame = fake_frame()
 
 #    print("ret = '%s'" % ret )
+    # Marker moved (user continued / single-stepped / jumped) and reseed is
+    # enabled: the cached listing's simulated register sets are stale. The
+    # code itself did not change, so keep the parsed listing and only re-run
+    # the register flow; fix_marker (below) updates the marker first, and the
+    # flow merges the real registers at the new marked instruction and
+    # simulates forward from there. Note: ret.marker is the OLD value until
+    # fix_marker runs, so compare against the live PC instead.
+    needs_reflow = False
+    if( ret is not None and fakedata is None and ( flow_reseed.value or seen_registers.value ) ):
+        live_pc = None
+        try:
+            live_pc = vdb.util.gint(f"${last_working_pc}")
+        except:
+            try:
+                live_pc = vdb.util.gint(arg)
+            except:
+                live_pc = None
+        if( live_pc is not None and ret.last_marker_addr is not None and int(live_pc) != ret.last_marker_addr ):
+            vdb.log(f"flow-reseed: pc {ret.last_marker_addr:#0x} -> {live_pc:#0x}, re-running register flow", level=4 )
+            needs_reflow = True
+
     if( ret is not None and fakedata is None ):
         ret.frame = frame
-        return fix_marker(ret,arg,frame,do_flow)
+        ret = fix_marker(ret,arg,frame,do_flow)
+        if( needs_reflow ):
+            register_flow(ret,frame,key)
+            for i in ret.instructions:
+                if( i.marked ):
+                    ret.last_marker_addr = i.address
+                    break
+        return ret
     ret = listing()
     ret.frame = frame
 #    vdb.util.bark() # print("BARK")
@@ -3184,7 +3243,18 @@ def parse_from_gdb( arg, fakedata = None, arch = None, fakeframe = None, cached 
     update_vars(ret,frame)
     ret.do_backtrack()
     if( do_flow ):
-        register_flow(ret,frame)
+        register_flow(ret,frame,key if fakedata is None else None)
+    # Remember where the "next to be executed" marker is for the
+    # vdb-asm-flow-reseed invalidation check on the next parse.
+    try:
+        for i in ret.instructions:
+            if( i.marked ):
+                ret.last_marker_addr = i.address
+                break
+        if( ret.last_marker_addr is None and ret.marker is not None ):
+            ret.last_marker_addr = ret.marker
+    except:
+        pass
     return ret
 
 
@@ -3251,13 +3321,20 @@ def current_registers( frame ):
 
 
 
-def register_flow( lng, frame : "gdb frame" ):
-    vdb.log(f"register_flow( {lng=}, {frame=} )",level=4)
+def register_flow( lng, frame : "gdb frame", key = None ):
+    vdb.log(f"register_flow( {lng=}, {frame=}, {key=})",level=4)
     global flow_vtable
     if( len(flow_vtable) == 0 ):
         gen_vtable()
     if( len( lng.instructions) == 0 ):
         return None
+    # Real register values recorded at PCs we previously stopped at
+    # (vdb-asm-seen-registers). Popped as the flow reaches them: the values
+    # were only true at that one pass, so a later loop iteration must not
+    # reuse them.
+    seen_map = {}
+    if( seen_registers.value and key is not None ):
+        seen_map = seen_register_cache.get(key, {})
 
     ins_addresses = {} # All instructions of this scope
     for i in lng.instructions:
@@ -3349,6 +3426,14 @@ def register_flow( lng, frame : "gdb frame" ):
             elif( len(ins.bytes) > 0 ):
                 possible_registers.set( "pc", ins.address + len(ins.bytes),origin="len(ins.bytes)" )
 
+        # vdb-asm-seen-registers: real values recorded when execution
+        # actually stopped here before. Consume (pop) them, so a second
+        # pass of a loop does not reuse a once-seen value as if it were
+        # still true.
+        sv = seen_map.pop( ins.address, None )
+        if( sv is not None ):
+            possible_registers.merge( sv, origin = "seen" )
+
         if( ins.last_seen_registers is not None ):
             ls = register_set()
             ls.merge( ins.last_seen_registers, origin = "last_seen" )
@@ -3373,6 +3458,10 @@ def register_flow( lng, frame : "gdb frame" ):
 #                        possible_registers.dump()
             possible_registers.merge(cr)
             ins.last_seen_registers = possible_registers.clone()
+            # vdb-asm-seen-registers: keep the real values at this PC so a
+            # re-run of the flow can reseed from them
+            if( seen_registers.value and key is not None ):
+                record_seen_registers( key, ins.address, cr )
 
         # XXX Refactor to have the register setting etc. just once
         # Check if we have a special function handling more than the basics

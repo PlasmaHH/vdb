@@ -100,6 +100,28 @@ can change what you see or break the simulation dispatch.
 This requires the `capstone` package (it is listed in `requirements.txt`). If it is not installed, vdb logs a
 warning once and falls back to the text-only parsing.
 
+### Register flow re-seeding
+
+The register value annotations (`%=0x…`) are a simulation: vdb starts from the real registers at the
+next-to-be-executed marker and simulates forward. If you `continue` or `next` past where the simulation was
+started, the old simulated values become stale until the next disassembly re-runs the flow. Two parameters
+control that:
+
+* `vdb-asm-flow-reseed` (default `True`) — whenever the marker (PC) moves, the
+  register flow is re-run, so the annotations are re-seeded from the current real
+  registers at the new position. The parsed disassembly is kept, only the
+  simulation is redone (no re-disassembly). Set it `off` to keep the old behaviour
+  where the flow only re-runs when the listing is rebuilt for other reasons
+  (e.g. a new symbol/line is shown).
+* `vdb-asm-seen-registers` (default `False`, implies `flow-reseed`) — additionally records the real register
+  values at every PC the program actually stopped at, and seeds the flow with them when it reaches that PC again
+  (useful when single-stepping: instructions between two stops are still simulated, but every stop point is
+  anchored to the values you actually had). Recorded values are consumed on each flow pass, so a loop
+  iteration never reuses a value that was only true on the previous pass.
+
+Both are off by default, i.e. the previous behaviour. The recorded values are kept per function and dropped
+when the executable changes.
+
 ### `dis/<context>`
 This limits the displayed disassembly to the context of the passed amount of lines around the `$rip` marker. Should
 there be no such marker, this has no special effect. Note that the whole disassembly will be generated, filtered, and
@@ -194,7 +216,10 @@ for each supported assembler instruction.
 
 ### Jump annotations
 When `vdb-asm-annotate-jumps`  is active, then all (detected and supported) conditional jump instructions will output
-when they detected via register flow analysis whether the jump is being taken.
+when they detected via register flow analysis whether the jump is being taken. The execution marker on the instruction
+shows the result: green = condition true (taken / byte 1 written), red = false, yellow = flags unknown. `setcc`
+instructions are always executed (they always store a byte), so their marker uses the condition result to indicate the
+value written to the destination register.
 
 ### constants
 Whenever we load some constants into registers or similar, we annotate them as good as we can. Mostly this will be a

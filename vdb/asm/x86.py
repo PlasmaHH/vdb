@@ -11,25 +11,73 @@ name = "x86"
 
 call_preserved_registers = [ "rbx", "rsp", "rbp", "r12", "r13", "r14", "r15" ]
 
+# Maps every condition name (with "j" prefix) to the canonical mnemonic of
+# its jconditions key. Every value is j<key> where <key> is in jconditions,
+# so one lookup resolves any synonym. Semantics (Intel/AT&T alias table):
+#   e/eq/z: ZF            ne/nz: !ZF
+#   b/c/cz/cc: CF         nb/nc/hi: !CF         jnae: !CF (not above-or-equal)
+#   lo/los/be/na: CF|ZF   a/nbe: !CF&!ZF
+#   l/lt/nge/nl: SF!=OF   ge/gei/geu: SF==OF
+#   le/lei/leu/ng/less: ZF|SF!=OF   g/gt/nle/nlt/sgt: !ZF&SF==OF
+#   p/pe: PF              np/po: !PF
+#   s: SF                 ns: !SF
+#   o: OF                 no: !OF
+# jcxz/jecxz map to a non-jconditions sentinel: they depend on a counter, so
+# condition_key() returns None (flag-only check impossible).
 jaliases = {
-        "jae"  : "jnb",
-        "jbe"  : "jna",
-        "jc"   : "jb",
-        "jnae" : "jb",
-        "jnbe" : "ja",
-        "jnc"  : "jnb",
-        "jnge" : "jl",
-        "jng"  : "jle",
-        "jnle" : "jg",
-        "jnl"  : "jge",
-        "jpe"  : "jp",
-        "jpo"  : "jnp",
+        "je"   : "je",
+        "jeq"  : "je",
         "jz"   : "je",
+        "jne"  : "jne",
+        "jnz"  : "jne",
+        "jb"   : "jb",
+        "jc"   : "jb",
+        "jcc"  : "jb",
+        "jcs"  : "jb",
+        "jcz"  : "jb",
+        "jnae" : "jnb",
+        "jnb"  : "jnb",
+        "jnc"  : "jnb",
+        "jhi"  : "jnb",
+        "jae"  : "jna",
+        "jlo"  : "jna",
+        "jlos" : "jna",
+        "jbe"  : "jna",
+        "jna"  : "jna",
+        "ja"   : "ja",
+        "jnbe" : "ja",
+        "jl"   : "jl",
+        "jlt"  : "jl",
+        "jnge" : "jl",
+        "jnl"  : "jl",
+        "jge"  : "jge",
+        "jgei" : "jge",
+        "jgeu" : "jge",
+        "jsge" : "jge",
+        "jle"  : "jle",
+        "jlei" : "jle",
+        "jleu" : "jle",
+        "jng"  : "jle",
+        "jless": "jle",
+        "jg"   : "jg",
+        "jgt"  : "jg",
+        "jnle" : "jg",
+        "jnlt" : "jg",
+        "jsgt" : "jg",
+        "jp"   : "jp",
+        "jpe"  : "jp",
+        "jnp"  : "jnp",
+        "jpo"  : "jnp",
+        "js"   : "js",
+        "jns"  : "jns",
+        "jo"   : "jo",
+        "jno"  : "jno",
+        "jcxz" : "jcxz",
+        "jecxz": "jcxz",
         }
 
 # FLAG, FLAG, bool => (FLAG == FLAG) == bool
 
-# use_or, exflags, explanation
 jconditions = {
         "e"  : ( False, [ ( "ZF", 1, True ) ], "" ),
         "ne" : ( False, [ ( "ZF", 0, True ) ], "" ),
@@ -49,6 +97,18 @@ jconditions = {
         "no" : ( False, [ ( "OF", 0, True ) ], "" ),
 
         } # All others not supported yet due to no support for these flags yet
+
+# Maps a condition suffix (without the leading "j", e.g. "nc") to its
+# jconditions key, resolving the jump-style aliases (e.g. "nc" -> "nb").
+# Returns None for suffixes with no flag check (e.g. "cxz" — needs a count
+# value) or unknown ones.
+def condition_key( suffix ):
+    key = jaliases.get( "j" + suffix, "j" + suffix )
+    key = key[1:] # jaliases values (and the fallback) carry the "j" prefix,
+                  # jconditions keys do not
+    if( key in jconditions ):
+        return key
+    return None
 
 prefixes = set([ "rep","repe","repz","repne","repnz", "lock", "bnd", "cs", "ss", "ds", "es", "fs", "gs", "notrack", "data16", "rex" ])
 return_mnemonics = set (["ret","retq","iret"])
@@ -189,6 +249,23 @@ class instruction( vdb.asm.instruction_base ):
     @vdb.overrides
     # XXX We need to implement cmov here
     def executes( self, flags ):
+        # setcc: always executes, but the condition check tells us WHICH byte
+        # gets written — drive the execution marker (green=1/red=0/yellow=?)
+        # from it, matching what vt_flow_set computes
+        if( self.mnemonic.startswith("set") ):
+            suffix = condition_key( self.mnemonic[3:] )
+            if( suffix is not None ):
+                taken,extrastring = vdb.asm.flag_check( suffix, flags, jconditions )
+                return (True,taken)
+            return (True,None)
+        # jcc: mark the condition as known so the execution X shows the
+        # taken-ness; the flow (vt_flow_j) annotates and routes
+        if( self.conditional_jump ):
+            suffix = condition_key( self.mnemonic[1:] )
+            if( suffix is not None ):
+                taken,extrastring = vdb.asm.flag_check( suffix, flags, jconditions )
+                return (True,taken)
+            return (True,None)
         if( self.conditional ):
             return (False,True)
         else:
@@ -278,6 +355,7 @@ class instruction( vdb.asm.instruction_base ):
         # Any jump or call?
         if( self.mnemonic in conditional_jump_mnemonics ):
             self.conditional_jump = True
+            self.conditional = True
             self.jump = True
         elif( self.mnemonic in call_mnemonics ):
             self.call = True
@@ -459,8 +537,12 @@ def vt_flow_j( ins, frame, possible_registers, possible_flags , executes ):
 
     mnemonic = jaliases.get( ins.mnemonic, ins.mnemonic )
     mnemonic = mnemonic[1:] # cut of the "j"
+    suffix = condition_key( mnemonic )
+    if( suffix is None ):
+        ins.add_extra(f"Unhandled conditional jump: condition {mnemonic} unknown")
+        return ( possible_registers, possible_flags )
 
-    taken,extrastring = vdb.asm.flag_check( mnemonic, possible_flags, jconditions )
+    taken,extrastring = vdb.asm.flag_check( suffix, possible_flags, jconditions )
     if( taken is not None ):
         if( taken ):
             ins.add_extra(f"Jump taken" + extrastring)
@@ -482,8 +564,11 @@ def vt_flow_set( ins, frame, possible_registers, possible_flags , executes ):
     # Dispatched for the whole family (sete/setne/setb/...) via the
     # longest-prefix synthesis; the suffix is the same condition set as jcc.
     mnemonic = ins.mnemonic[3:] # cut off the "set"
-    # jaliases keys carry the "j" prefix (jnc->jnb); map the suffix alone
-    suffix = jaliases.get( "j" + mnemonic, mnemonic )
+    # condition_key maps the suffix through the jump aliases to a jconditions
+    # key (e.g. "na" -> "na", "nc" -> "nb"); None for unknown/counter-based
+    # suffixes, in which case flag_check reports "unknown" and we treat the
+    # written byte as unknown
+    suffix = condition_key( mnemonic )
 
     taken,extrastring = vdb.asm.flag_check( suffix, possible_flags, jconditions )
 
