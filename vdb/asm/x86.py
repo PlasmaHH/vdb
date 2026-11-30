@@ -473,6 +473,78 @@ def vt_flow_j( ins, frame, possible_registers, possible_flags , executes ):
 
     return ( possible_registers, possible_flags )
 
+def vt_flow_set( ins, frame, possible_registers, possible_flags , executes ):
+    # setcc dest: ALWAYS executes (it is NOT a conditionally-executed
+    # instruction) — it stores the value of the condition, 1 or 0, in dest.
+    # "Conditional" only describes the value, not the execution. Unknown
+    # flag(s) => the written byte is 1 or 0 (unknown); the upper bytes of
+    # dest stay what they were.
+    # Dispatched for the whole family (sete/setne/setb/...) via the
+    # longest-prefix synthesis; the suffix is the same condition set as jcc.
+    mnemonic = ins.mnemonic[3:] # cut off the "set"
+    # jaliases keys carry the "j" prefix (jnc->jnb); map the suffix alone
+    suffix = jaliases.get( "j" + mnemonic, mnemonic )
+
+    taken,extrastring = vdb.asm.flag_check( suffix, possible_flags, jconditions )
+
+    dest = ins.arguments[0]
+    dreg = dest.register
+    if( dest.dereference ):
+        ins.unhandled = True
+        ins.add_explanation("Set with memory destination not handled")
+        return ( possible_registers, possible_flags )
+
+    # dest is a sub-register (e.g. setb %al): the CPU writes only that byte,
+    # the upper bytes keep their value — merge into the tracked parent
+    parent = None
+    for r in reg_alts( dreg ):
+        if( r == dreg or vdb.register.register_size( r ) != 64 ):
+            continue
+        parent = r
+        break
+    if( parent is None ):
+        # r8-r11 byte/half forms (r8b, sil, ...) have no alias tuple: the
+        # parent is the name without the size suffix
+        for cand in ( dreg[:-1], dreg[:1] + dreg[2:] ):
+            if( vdb.register.register_size( cand ) == 64 ):
+                parent = cand
+                break
+
+    if( taken is None ):
+        # value unknown: if the parent is tracked we only lost the written
+        # byte, so the whole 64-bit value is unknown; otherwise drop it
+        if( parent is not None ):
+            possible_registers.set( parent, None, origin = "flow_set" )
+        else:
+            possible_registers.set( dreg, None, origin = "flow_set" )
+        ins.add_explanation(f"Set {dreg} to 1 or 0 depending on condition ({extrastring.strip()}) — flag unknown, value unknown")
+        return ( possible_registers, possible_flags )
+
+    val = 1 if taken else 0
+    bs = vdb.register.register_size( dreg )
+    if( parent is not None ):
+        pv,_,_ = possible_registers.get( parent )
+        if( pv is None ):
+            pv,_,_ = possible_registers.get( dreg )
+        if( pv is None ):
+            possible_registers.set( parent, None, origin = "flow_set" )
+            ins.add_explanation(f"Condition ({extrastring.strip()}) is {'true' if taken else 'false'}: sets {dreg} to {val} (upper bytes unknown)")
+            return ( possible_registers, possible_flags )
+        pv &= 0xFFFFFFFFFFFFFFFF
+        byte_mask = ( 1 << bs ) - 1
+        shift = ( bs * ( ( vdb.register.register_size( parent ) // bs ) - 1 ) )
+        res = ( pv & ~ ( byte_mask << shift ) ) | ( val << shift )
+        possible_registers.set( parent, res, origin = "flow_set" )
+    else:
+        possible_registers.set( dreg, val, origin = "flow_set" )
+
+    if( taken ):
+        ins.add_explanation(f"Condition ({extrastring.strip()}) is true: sets {dreg} to 1")
+    else:
+        ins.add_explanation(f"Condition ({extrastring.strip()}) is false: sets {dreg} to 0")
+
+    return ( possible_registers, possible_flags )
+
 def vt_flow_push( ins, frame, possible_registers, possible_flags , executes ):
     vl,rname,_ = possible_registers.get("rsp")
     oldvl=vl
