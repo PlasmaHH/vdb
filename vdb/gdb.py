@@ -187,6 +187,10 @@ class Inferior:
     def clear_memory( cls ):
         cls.mem = {}
 
+    def write_memory( self, addr, data ):
+        for i,c in enumerate( data ):
+            Inferior.mem[int(addr)+i] = c
+
     def architecture( self ):
         return Architecture()
 
