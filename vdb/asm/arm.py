@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import re
+import struct
 import gdb
 import vdb.asm
 import rich
@@ -653,6 +654,11 @@ _arm_reg_names = {
         "pc":"r15","lr":"r14","sp":"r13",
         "fp":"r11","ip":"r12","sl":"r10","bl":"r11",
         }
+# VFP single-precision registers: identity mapping so arm_reg_name()
+# accepts them and register_size() (arm -> pointer_size) gives them 32 bits.
+for _i in range(16):
+    _n = f"s{_i}"
+    _arm_reg_names[_n] = _n
 
 def arm_reg_name( name ):
     if( name is None ):
@@ -1282,6 +1288,107 @@ def vt_flow_stmdb( ins, frame, possible_registers, possible_flags , executes ):
         possible_registers.set( ins.arguments[0].register, target )
 
     ins.add_explanation(extext)
+    return (possible_registers,possible_flags)
+
+# ---- VFP (single precision) ------------------------------------------------
+# Float registers are tracked as 32-bit bit patterns; the sim converts to
+# python float for the math and back. No FPSCR flags are modeled (the
+# sim only tracks APSR N/Z/C/V), so all VFP handlers leave the flags alone.
+
+def _arm_float( ins, arg, possible_registers ):
+    # Resolve an s-register or immediate operand to a python float.
+    # Returns None when it cannot be resolved.
+    reg = arg.register
+    if( reg is not None ):
+        v,_,_ = arg.value( possible_registers )
+        if( v is None ):
+            return None
+        return struct.unpack( "f", ( int(v) & 0xffffffff ).to_bytes( 4, "little" ) )[0]
+    imm = arg.immediate
+    if( isinstance( imm, float ) ):
+        return imm
+    if( isinstance( imm, int ) ):
+        # Immediate on a float insn: the disassembler prints the raw bits
+        # with a comment (e.g. "vmov.f32 s0, #112 @ 0x3f800000  1.0").
+        # The real value is in the reference — prefer it, fall back to
+        # interpreting the immediate as bit patterns.
+        for ref,_ in ( getattr( ins, "reference", None ) or [] ):
+            m = re.search( r"0x[0-9a-f]{8}", ref )
+            if( m ):
+                return struct.unpack( "f", int(m.group(0),16).to_bytes( 4, "little" ) )[0]
+        return struct.unpack( "f", ( imm & 0xffffffff ).to_bytes( 4, "little" ) )[0]
+    return None
+
+def _float_bits( f ):
+    return struct.unpack( "I", struct.pack( "f", f ) )[0]
+
+def vt_flow_vmov( ins, frame, possible_registers, possible_flags , executes ):
+    # vmov forms:
+    #   vmov.s/vmov.f32  s0, #imm        immediate (bits in the reference)
+    #   vmov             s0, s1          float <-> float copy
+    #   vmov             r0, s1          float bit pattern -> integer register
+    #   vmov             s0, r1          integer register -> float bit pattern
+    a0, a1 = ins.arguments[0], ins.arguments[1]
+    dreg = a0.register
+    sreg = a1.register
+
+    if( dreg is not None and sreg is None and a1.immediate is not None ):
+        f = _arm_float( ins, a1, possible_registers )
+        res = _float_bits( f ) if f is not None else None
+        possible_registers.set( dreg, res, origin = "flow_vmov" )
+        ins.add_explanation(f"Move immediate {vdb.asm.format_unknown(a1.immediate)} into float register {dreg}" + ( f" (bit pattern {res:#010x} = {f})" if res is not None else "" ))
+        return (possible_registers,possible_flags)
+
+    fv, _, _ = a1.value( possible_registers )
+    possible_registers.set( dreg, fv, origin = "flow_vmov" )
+    kind = "float" if sreg is not None else "integer"
+    ins.add_explanation(f"Move contents of {kind} register {a1.register} to {kind} register {dreg} (32-bit bit pattern)")
+    return (possible_registers,possible_flags)
+
+def _arm_vfp_binop( base, op, fmt ):
+    def flow( ins, frame, possible_registers, possible_flags , executes ):
+        a0,a1,a2 = ins.arguments
+        f1 = _arm_float( ins, a1, possible_registers )
+        f2 = _arm_float( ins, a2, possible_registers )
+        if( f1 is not None and f2 is not None ):
+            res = op( f1, f2 )
+            bits = _float_bits( res )
+            possible_registers.set( a0.register, bits, origin = f"flow_{base}" )
+            ins.add_explanation(fmt.format( vdb.asm.format_unknown(f1), vdb.asm.format_unknown(f2), a0, res, f"{bits:#010x}" ))
+        else:
+            possible_registers.set( a0.register, None, origin = f"flow_{base}" )
+        return (possible_registers,possible_flags)
+    return flow
+
+def _arm_vdiv( f1, f2 ):
+    return f1 / f2 if f2 != 0 else 0.0
+
+vt_flow_vadd = _arm_vfp_binop( "vadd", lambda a,b: a+b, "Float add {0} + {1} => {2} = {3} (bit pattern {4})" )
+vt_flow_vsub = _arm_vfp_binop( "vsub", lambda a,b: a-b, "Float subtract {0} - {1} => {2} = {3} (bit pattern {4})" )
+vt_flow_vmul = _arm_vfp_binop( "vmul", lambda a,b: a*b, "Float multiply {0} * {1} => {2} = {3} (bit pattern {4})" )
+vt_flow_vdiv = _arm_vfp_binop( "vdiv", _arm_vdiv, "Float divide {0} / {1} => {2} = {3} (bit pattern {4})" )
+
+def vt_flow_vldr( ins, frame, possible_registers, possible_flags , executes ):
+    # vldr s0, [r12, #0] — float load; the memory holds the IEEE-754 bits
+    # value() on a dereference operand returns (memory_value, address, stale);
+    # the address already includes the offset. Same pattern as vt_flow_ldr.
+    val, addr, _ = ins.arguments[1].value( possible_registers, target = ins.arguments[0] )
+    possible_registers.set( ins.arguments[0].register, val, origin = "flow_vldr" )
+    if( addr is not None ):
+        ins.loads_from.add( int(addr) )
+    fl = struct.unpack( "f", ( ( val & 0xffffffff ) if val is not None else 0 ).to_bytes( 4, "little" ) )[0] if val is not None else None
+    ins.add_explanation(f"Load float {vdb.asm.format_unknown(fl)} from memory address {vdb.asm.format_unknown(addr,'{:#0x}')} into register {ins.arguments[0].register}")
+    return (possible_registers,possible_flags)
+
+def vt_flow_vstr( ins, frame, possible_registers, possible_flags , executes ):
+    # vstr s6, [r12, #0x20] — float store. Same pattern as vt_flow_str:
+    # value() on the memory operand returns (read_val, address, stale); we
+    # only need the address for the store.
+    rval,_,_ = ins.arguments[0].value( possible_registers )
+    _, addr, _ = ins.arguments[1].value( possible_registers )
+    _arm_store( addr, rval, ins )
+    fl = struct.unpack( "f", ( ( rval & 0xffffffff ) if rval is not None else 0 ).to_bytes( 4, "little" ) )[0] if rval is not None else None
+    ins.add_explanation(f"Store float {vdb.asm.format_unknown(fl)} into memory at {vdb.asm.format_unknown(addr,'{:#0x}')}")
     return (possible_registers,possible_flags)
 
 def _arm_shift_c( op, count, opname ):
