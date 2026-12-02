@@ -3605,7 +3605,11 @@ def register_flow( lng, frame : "gdb frame", key = None, reseed_from = None ):
                             best_candidate = mn
                 if( best_candidate is None ):
                     ins.unhandled = True
-                    # Store for later to be quicker
+                    # Store for later to be quicker. Also log the first
+                    # encounter (file only by default) so real-world usage
+                    # can be grepped out of the logs to find mnemonics worth
+                    # adding a flow handler for.
+                    vdb.log(f"No flow handler for mnemonic {ins.mnemonic} @ {ins.address:#0x}, instruction: {ins.args_string.strip()}",level=4)
                     unhandled_mnemonics.add( ins.mnemonic )
                 else:
                     fun = flow_vtable[best_candidate]
