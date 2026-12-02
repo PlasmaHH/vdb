@@ -458,10 +458,10 @@ Instructions in range 0x8001214 - 0x8001250 of HAL_MspInit
      0x08001238     <+36>:      e8df f013 tbh       [pc, r3, lsl #1]      ! 
      0x0800123c     <+40>:      ee00 0a10 vmov      s0, r0                ! 
      0x08001240     <+44>:      ebc1 0002 rsb.w     r0, r1, r2            ! %=0x0
-     0x08001244     <+48>:      ea6f 0102 mvn.w     r1, r2                ! 
-     0x08001248     <+52>:      fab3 f283 clz       r2, r3                ! 
+     0x08001244     <+48>:      ea6f 0102 mvn.w     r1, r2                  
+     0x08001248     <+52>:      fab3 f283 clz       r2, r3                  
      0x0800124c     <+56>:      c40f      stmia     r4!, {r0, r1, r2, r3}   %=0x0
-     0x0800124e     <+58>:      eb45 0406 adc.w     r4, r5, r6            ! 
+     0x0800124e     <+58>:      eb45 0406 adc.w     r4, r5, r6              
      0x08001250     <+60>:      eeb5 0ac0 vcmpe.f32 s0, #0.0              ! 
 The target architecture is set to "i386:x86-64".
 info proc mapping: No current process: you must name one.
