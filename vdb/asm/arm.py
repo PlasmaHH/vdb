@@ -145,6 +145,7 @@ class asm_arg(vdb.asm.asm_arg_base):
 
     def __init__( self, target, arg ):
         self.writeback = False
+        self.jmp_target_str = None
         super().__init__( target, arg )
 
     @vdb.overrides
@@ -167,6 +168,10 @@ class asm_arg(vdb.asm.asm_arg_base):
                 arg = args[0].strip()
                 # we throw away the symbolname here, do we want to keep it in case no other way shows it?
             self.jmp_target = vdb.util.rxint( arg )
+            # keep the exact printed form (e.g. "0x0000") for __str__ round-trip;
+            # rxint collapses leading zeros so re-printing the int would fail
+            # the reassembly check in parse()
+            self.jmp_target_str = arg
         elif( arg.startswith("#") ):
             if( arg.startswith("#0x") ):
                 self.immediate = vdb.util.xint(arg[1:])
@@ -267,7 +272,11 @@ class asm_arg(vdb.asm.asm_arg_base):
             else:
                 ret += f"#{self.immediate}"
         if( self.jmp_target is not None ):
-            ret += f"{self.jmp_target:#0x}"
+            # prefer the exact printed form (keeps leading zeros like "0x0000")
+            if( self.jmp_target_str is not None ):
+                ret += self.jmp_target_str
+            else:
+                ret += f"{self.jmp_target:#0x}"
 
         if( self.writeback ):
             ret += "!"
@@ -1572,23 +1581,108 @@ def vt_flow_cpsie( ins, frame, possible_registers, possible_flags , executes ):
     # XXX Change the mask registers? Guess the exact bits depend on the arch?
     return ( possible_registers, possible_flags )
 
-def vt_flow_ldm( ins, frame, possible_registers, possible_flags , executes ):
+def _arm_ldm_stm( ins, frame, possible_registers, possible_flags , executes ):
+    # Shared implementation for ldmia/ldmib/ldmia/ldmda/stmia/stmib/stmda/stmdb
+    # (and their .w Thumb-2 forms). The base register is arguments[0] and is
+    # written back when it carries a "!" (arguments[0].writeback).
+    #
+    # Addressing per the ARM ARM (r = base value before the instruction):
+    #   IA (ldmia/stmia, pre-increment):  transfers at r + 4*i, final address r + 4*n
+    #   IB (ldmib/stmib, post-increment): transfers at r + 4*i, final address r + 4*(n-1)
+    #   DA (ldmda/stmda, pre-decrement):  transfers at r - 4*i, final address r - 4*n
+    #   DB (ldmdb/stmdb, post-decrement): transfers at r - 4*i, final address r - 4*(n-1)
+    # (i = 0..n-1, in ascending hardware register order; the assembler sorts
+    #  the register list, which is the order the transfers happen in)
     mnem = ins.mnemonic.removesuffix(".w")
-    variant = mnem[3:]
+    is_load = mnem.startswith("ldm")
+    if( is_load ):
+        base = mnem[3:]
+        origin = "flow_ldm"
+        what = "Load Multiple"
+    else:
+        base = mnem[3:]
+        origin = "flow_stm"
+        what = "Store Multiple"
+    mode_name = { "ia": "Increment After (pre-increment)",
+                  "ib": "Increment Before (post-increment)",
+                  "da": "Decrement After (pre-decrement)",
+                  "db": "Decrement Before (post-decrement)" }.get( base, base )
+    base_reg = arm_reg_name( ins.arguments[0].register )
+    writeback = ins.arguments[0].writeback
 
-    src = ins.arguments[0].register
     regs = []
     for r in ins.arguments[1:]:
-        regs.append(r.register)
-        possible_registers.set(r.register,None)
-    regs = ",".join(regs)
+        name = arm_reg_name( r.register )
+        if( name is not None ):
+            regs.append(name)
 
-    ins.add_explanation(f"Loads registers {regs} from {src}")
-    if "pc" in regs:
-        ins.add_explanation("pc is in registers, this acts like a branch")
-    # XXX Do the actual functional implementation of loading
-    # handle IA/FD versions properly
+    r,_,_ = possible_registers.get( base_reg )
+    n = len(regs)
+
+    extext = _format_unknown( f"{what} ({mode_name}) {': ' if is_load else ''}{', '.join(regs) if regs else ''} {'' if is_load else 'from '}base {0}", ( r, "{:#0x}" ))
+
+    if( r is None ):
+        for name in regs:
+            possible_registers.set( name, None, origin = origin )
+        if( writeback ):
+            possible_registers.set( base_reg, None, origin = origin )
+        ins.add_explanation( extext + f", base {base_reg} unknown so all values unknown" )
+        return ( possible_registers, possible_flags )
+
+    step = 4
+    if( n ):
+        # pre-decrement (DA) and post-decrement (DB) address downward
+        if( base in ( "da", "db" ) ):
+            addr_i = lambda i: r - step * i
+            final = r - step * ( n if base == "da" else n - 1 )
+        else:
+            addr_i = lambda i: r + step * i
+            final = r + step * ( n if base == "ia" else n - 1 )
+    else:
+        addr_i = lambda i: r
+        final = r
+
+    if( is_load ):
+        for i, name in enumerate(regs):
+            if( name == "pc" ):
+                possible_registers.set( name, None, origin = origin )
+                continue
+            val = None
+            try:
+                mv = vdb.memory.read( addr_i(i), 4 )
+                if( mv is not None ):
+                    val = int.from_bytes( bytes(mv), "little" ) & 0xffffffff
+            except:
+                val = None
+            possible_registers.set( name, val, origin = origin )
+            if( val is not None ):
+                ins.loads_from.add( addr_i(i) )
+        if( n ):
+            extext += f", from addresses {addr_i(0):#0x} .. {addr_i(n-1):#0x}"
+        if( "pc" in regs ):
+            extext += ", pc is in the register list, this acts like a branch"
+    else:
+        for i, name in enumerate(regs):
+            rval,_,_ = possible_registers.get( name )
+            if( rval is not None ):
+                try:
+                    vdb.memory.write( addr_i(i), ( rval & 0xffffffff ).to_bytes( 4, "little" ) )
+                except:
+                    pass
+                extext += f", {name}={rval:#0x} to {addr_i(i):#0x}"
+
+    if( writeback ):
+        possible_registers.set( base_reg, final, origin = origin )
+        extext += f", writes back {base_reg}={final:#0x}"
+
+    ins.add_explanation(extext)
     return ( possible_registers, possible_flags )
+
+def vt_flow_ldm( ins, frame, possible_registers, possible_flags , executes ):
+    return _arm_ldm_stm( ins, frame, possible_registers, possible_flags, executes )
+
+def vt_flow_stm( ins, frame, possible_registers, possible_flags , executes ):
+    return _arm_ldm_stm( ins, frame, possible_registers, possible_flags, executes )
 
 def current_flags( frame ):
     for cand in [ "fpscr", "xpsr", "xPSR", "apsr" ]:
