@@ -936,46 +936,126 @@ def vt_flow_mul( ins, frame, possible_registers, possible_flags , executes ):
     ins.add_explanation(extext)
     return (possible_registers,possible_flags)
 
+def _smul_signed( w ):
+    w &= 0xffffffff
+    return w - 0x100000000 if ( w & 0x80000000 ) else w
+
 def vt_flow_smull( ins, frame, possible_registers, possible_flags , executes ):
     # smull r8, r9, r8, r5: 64-bit signed multiply, low word in arg0, high in arg1
+    # binutils also prints the T2 multiply-ACCUMULATE (MLA) as "smull Rd, Rd, Rn, Rm"
+    # (rdhi == rdlo, no separate "mla" mnemonic from GDB), so handle that form here.
+    # READ ALL operands before any write — the dest pair can alias the sources.
     lo = arm_reg_name( ins.arguments[0].register )
     hi = arm_reg_name( ins.arguments[1].register )
+    lo_old,_,_ = ins.arguments[0].value( possible_registers )
+    hi_old,_,_ = ins.arguments[1].value( possible_registers )
     left,_,_ =  ins.arguments[2].value( possible_registers )
     right,_,_ =  ins.arguments[3].value( possible_registers )
 
-    extext = f"64-bit multiply of {vdb.asm.format_unknown(left)} by {vdb.asm.format_unknown(right,'{}')}"
-    if( left is not None and right is not None ):
-        l = left & 0xffffffff
-        r = right & 0xffffffff
-        l = l - 0x100000000 if ( l & 0x80000000 ) else l
-        r = r - 0x100000000 if ( r & 0x80000000 ) else r
-        prod = ( l * r ) & 0xffffffffffffffff
-        possible_registers.set( lo, prod & 0xffffffff, origin = "flow_smull" )
-        possible_registers.set( hi, ( prod >> 32 ) & 0xffffffff, origin = "flow_smull" )
-        extext += f" => {prod:#018x}"
+    is_mla = ( lo == hi )
+    if( is_mla ):
+        extext = f"64-bit signed multiply-accumulate: {vdb.asm.format_unknown(left)} * {vdb.asm.format_unknown(right,'{}')} added to {vdb.asm.format_unknown(lo_old)}"
+        if( lo_old is not None and left is not None and right is not None ):
+            prod = ( _smul_signed(left) * _smul_signed(right) + lo_old ) & 0xffffffffffffffff
+            possible_registers.set( lo, prod & 0xffffffff, origin = "flow_smull" )
+            extext += f" => {prod:#08x}"
+        else:
+            possible_registers.set( lo, None, origin = "flow_smull" )
     else:
-        possible_registers.set( lo, None, origin = "flow_smull" )
-        possible_registers.set( hi, None, origin = "flow_smull" )
+        extext = f"64-bit multiply of {vdb.asm.format_unknown(left)} by {vdb.asm.format_unknown(right,'{}')}"
+        if( left is not None and right is not None ):
+            prod = ( _smul_signed(left) * _smul_signed(right) ) & 0xffffffffffffffff
+            possible_registers.set( lo, prod & 0xffffffff, origin = "flow_smull" )
+            possible_registers.set( hi, ( prod >> 32 ) & 0xffffffff, origin = "flow_smull" )
+            extext += f" => {prod:#018x}"
+        else:
+            possible_registers.set( lo, None, origin = "flow_smull" )
+            possible_registers.set( hi, None, origin = "flow_smull" )
 
     ins.add_explanation(extext)
     return (possible_registers,possible_flags)
 
 def vt_flow_umull( ins, frame, possible_registers, possible_flags , executes ):
-    # umull r8, r9, r8, r5: 64-bit unsigned multiply
+    # umull r8, r9, r8, r5: 64-bit unsigned multiply, low word in arg0, high in arg1
+    # binutils also prints the T2 multiply-ACCUMULATE (MLA) as "umull Rd, Rd, Rn, Rm"
+    # (rdhi == rdlo, no separate "mla" mnemonic from GDB), so handle that form here.
+    # READ ALL operands before any write — the dest pair can alias the sources.
     lo = arm_reg_name( ins.arguments[0].register )
     hi = arm_reg_name( ins.arguments[1].register )
+    lo_old,_,_ = ins.arguments[0].value( possible_registers )
+    hi_old,_,_ = ins.arguments[1].value( possible_registers )
     left,_,_ =  ins.arguments[2].value( possible_registers )
     right,_,_ =  ins.arguments[3].value( possible_registers )
 
-    extext = f"64-bit unsigned multiply of {vdb.asm.format_unknown(left)} by {vdb.asm.format_unknown(right,'{}')}"
-    if( left is not None and right is not None ):
-        prod = ( ( left & 0xffffffff ) * ( right & 0xffffffff ) ) & 0xffffffffffffffff
-        possible_registers.set( lo, prod & 0xffffffff, origin = "flow_umull" )
-        possible_registers.set( hi, ( prod >> 32 ) & 0xffffffff, origin = "flow_umull" )
-        extext += f" => {prod:#018x}"
+    is_mla = ( lo == hi )
+    if( is_mla ):
+        extext = f"64-bit unsigned multiply-accumulate: {vdb.asm.format_unknown(left)} * {vdb.asm.format_unknown(right,'{}')} added to {vdb.asm.format_unknown(lo_old)}"
+        if( lo_old is not None and left is not None and right is not None ):
+            prod = ( ( ( left & 0xffffffff ) * ( right & 0xffffffff ) ) + ( lo_old & 0xffffffff ) ) & 0xffffffffffffffff
+            possible_registers.set( lo, prod & 0xffffffff, origin = "flow_umull" )
+            extext += f" => {prod:#08x}"
+        else:
+            possible_registers.set( lo, None, origin = "flow_umull" )
     else:
-        possible_registers.set( lo, None, origin = "flow_umull" )
-        possible_registers.set( hi, None, origin = "flow_umull" )
+        extext = f"64-bit unsigned multiply of {vdb.asm.format_unknown(left)} by {vdb.asm.format_unknown(right,'{}')}"
+        if( left is not None and right is not None ):
+            prod = ( ( left & 0xffffffff ) * ( right & 0xffffffff ) ) & 0xffffffffffffffff
+            possible_registers.set( lo, prod & 0xffffffff, origin = "flow_umull" )
+            possible_registers.set( hi, ( prod >> 32 ) & 0xffffffff, origin = "flow_umull" )
+            extext += f" => {prod:#018x}"
+        else:
+            possible_registers.set( lo, None, origin = "flow_umull" )
+            possible_registers.set( hi, None, origin = "flow_umull" )
+
+    ins.add_explanation(extext)
+    return (possible_registers,possible_flags)
+
+def vt_flow_smlal( ins, frame, possible_registers, possible_flags , executes ):
+    # smlal r8, r9, r5, r6: (r9,r8) += r5 * r6 (signed 64-bit accumulate)
+    # READ ALL operands before any write — the accumulators can alias the sources.
+    hi = arm_reg_name( ins.arguments[0].register )
+    lo = arm_reg_name( ins.arguments[1].register )
+    hi_old,_,_ = ins.arguments[0].value( possible_registers )
+    lo_old,_,_ = ins.arguments[1].value( possible_registers )
+    left,_,_ =  ins.arguments[2].value( possible_registers )
+    right,_,_ =  ins.arguments[3].value( possible_registers )
+
+    extext = f"64-bit signed multiply-accumulate: {vdb.asm.format_unknown(left)} * {vdb.asm.format_unknown(right,'{}')} added to ({vdb.asm.format_unknown(hi_old)},{vdb.asm.format_unknown(lo_old)})"
+    if( hi_old is not None and lo_old is not None and left is not None and right is not None ):
+        old = ( ( hi_old & 0xffffffff ) << 32 ) | ( lo_old & 0xffffffff )
+        prod = ( _smul_signed(left) * _smul_signed(right) ) & 0xffffffffffffffff
+        res = ( old + prod ) & 0xffffffffffffffff
+        possible_registers.set( lo, res & 0xffffffff, origin = "flow_smlal" )
+        possible_registers.set( hi, ( res >> 32 ) & 0xffffffff, origin = "flow_smlal" )
+        extext += f" => {res:#018x}"
+    else:
+        possible_registers.set( lo, None, origin = "flow_smlal" )
+        possible_registers.set( hi, None, origin = "flow_smlal" )
+
+    ins.add_explanation(extext)
+    return (possible_registers,possible_flags)
+
+def vt_flow_umlal( ins, frame, possible_registers, possible_flags , executes ):
+    # umlal r11, r10, r6, r5: (r11,r10) += r6 * r5 (unsigned 64-bit accumulate)
+    hi = arm_reg_name( ins.arguments[0].register )
+    lo = arm_reg_name( ins.arguments[1].register )
+    # Read ALL operands before any write — the accumulators can alias sources
+    hi_old,_,_ = ins.arguments[0].value( possible_registers )
+    lo_old,_,_ = ins.arguments[1].value( possible_registers )
+    left,_,_ =  ins.arguments[2].value( possible_registers )
+    right,_,_ =  ins.arguments[3].value( possible_registers )
+
+    extext = f"64-bit unsigned multiply-accumulate: {vdb.asm.format_unknown(left)} * {vdb.asm.format_unknown(right,'{}')} added to ({vdb.asm.format_unknown(hi_old)},{vdb.asm.format_unknown(lo_old)})"
+    if( hi_old is not None and lo_old is not None and left is not None and right is not None ):
+        old = ( ( hi_old & 0xffffffff ) << 32 ) | ( lo_old & 0xffffffff )
+        prod = ( ( left & 0xffffffff ) * ( right & 0xffffffff ) ) & 0xffffffffffffffff
+        res = ( old + prod ) & 0xffffffffffffffff
+        possible_registers.set( lo, res & 0xffffffff, origin = "flow_umlal" )
+        possible_registers.set( hi, ( res >> 32 ) & 0xffffffff, origin = "flow_umlal" )
+        extext += f" => {res:#018x}"
+    else:
+        possible_registers.set( lo, None, origin = "flow_umlal" )
+        possible_registers.set( hi, None, origin = "flow_umlal" )
 
     ins.add_explanation(extext)
     return (possible_registers,possible_flags)
@@ -1617,16 +1697,18 @@ def vt_flow_mov( ins, frame, possible_registers, possible_flags , executes ):
 
 def vt_flow_bl( ins, frame, possible_registers, possible_flags , executes ):
     if( ins.next is not None ):
-        # LR is not saved by the caller as such even when we correctly return, LR might be different
-#        possible_registers.set( "lr", ins.next.address, origin = "flow_bl" )
+        # LR gets the return address: the instruction after this bl (thumb
+        # bit included — Cortex-M lr is always odd)
+        possible_registers.set( "r14", ins.next.address | 1, origin = "flow_bl" )
         ins.add_explanation(f"Branch to {vdb.asm.format_unknown(ins.targets,'{:#0x}')} and put return address {ins.next.address:#0x} in lr register (branch and link)")
+    else:
+        possible_registers.set( "r14", None, origin = "flow_bl" )
 
     possible_registers.set("r0",None, origin = "flow_bl")
     possible_registers.set("r1",None, origin = "flow_bl")
     possible_registers.set("r2",None, origin = "flow_bl")
     possible_registers.set("r3",None, origin = "flow_bl")
     possible_registers.set("r12",None, origin = "flow_bl")
-    possible_registers.set("lr",None, origin = "flow_bl")
     return (possible_registers,possible_flags)
 
 def vt_flow_cb( ins, frame, possible_registers, possible_flags , executes ):
