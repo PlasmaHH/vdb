@@ -133,10 +133,35 @@ class Architecture:
     def name( self ):
         return "x86"
 
+class fake_reg:
+    def __init__( self, name ):
+        self.name = name
+
 class Frame:
+    # Live register values for read_register(). Class-level so test commands
+    # can set them from gdb's "python" pseudo-command
+    # (the mock shares process memory with the test harness).
+    reg_values = {}
+    # The register names the mock frame reports; tests narrow this to a
+    # fixed set so current_registers() output is deterministic.
+    arch_regs = []
+
+    def __init__( self ):
+        pass
+
+    def read_register( self, reg ):
+        if isinstance(reg,str):
+            reg = reg.name if hasattr(reg,"name") else reg
+        return self.reg_values.get( reg )
 
     def architecture( self ):
-        return Architecture()
+        reglist = self.__class__.arch_regs
+        class arch:
+            def name( self ):
+                return "x86"
+            def registers( self ):
+                return [ fake_reg( n ) for n in reglist ]
+        return arch()
 
 def selected_frame( ):
     return Frame()

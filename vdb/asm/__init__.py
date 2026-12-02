@@ -167,6 +167,7 @@ use_capstone       = vdb.config.parameter("vdb-asm-capstone", True, docstring = 
 capstone_debug     = vdb.config.parameter("vdb-asm-capstone-debug", False, docstring = "verbose capstone cross-check logging")
 flow_reseed        = vdb.config.parameter("vdb-asm-flow-reseed", True, docstring = "re-run the register flow whenever the marker (PC) moved, so the annotations are re-seeded from the current real registers (the parsed listing is kept, only the simulation is redone)")
 seen_registers     = vdb.config.parameter("vdb-asm-seen-registers", False, docstring = "keep the real register values seen at every stopped PC and seed the register flow from them (single-stepping mode; implies flow-reseed)")
+stale_mark         = vdb.config.parameter("vdb-asm-stale-mark", True, docstring = "mark simulated values that were deduced before the (re-seeded) marker with a '?': '%=0x4' becomes '%?0x4', '@0x4000' becomes '@?0x4000' — those were simulated from an older seed and may be stale (fresh runs are never marked)")
 header_repeat      = vdb.config.parameter("vdb-asm-header-repeat", 50 )
 direct_output      = vdb.config.parameter("vdb-asm-direct-output", True )
 gv_limit           = vdb.config.parameter("vdb-asm-variable-expansion-limit", 3 )
@@ -457,7 +458,7 @@ class register_set:
     # Sets the value of a register, possible removing all alternative names that may be present
     # XXX We need to be able to handle in an easy way specifcations like %al and %ah, best would be through some extra
     # layer that can easily expanded for other archs
-    def set( self, name, value, remove_alts = True, origin = None ):
+    def set( self, name, value, remove_alts = True, origin = None, stale = False ):
 #        assert origin is not None
         if( remove_alts ):
             for rname in reg_alts(name):
@@ -478,7 +479,7 @@ class register_set:
             return
 
         try:
-            self.values[name] = ( int(value), origin )
+            self.values[name] = ( int(value), origin, stale )
         except (gdb.error, ValueError, TypeError):
             # value could not be turned into an int (unreadable memory, a raw
             # memory object, ...): treat it as unknown rather than crashing
@@ -498,37 +499,55 @@ class register_set:
 #        print(f"{name=}")
 #        print(f"{altval=}")
         for rname in reg_alts(name):
-            rv,origin = self.values.get(rname,(None,None) )
-            if( rv is not None ):
-                rs = vdb.register.register_size(name)
-#                print(f"{rv=}")
-#                print(f"{rs=}")
-                if( rs is not None ):
-                    mask = ( 1 << rs ) - 1
-                    rv &= mask
-#                print(f"{rv=}")
-                return ( rv, rname, origin )
-        return ( altval, name, None )
+            rvo = self.values.get(rname)
+            if rvo is None:
+                continue
+            # values are (value, origin, stale) — tolerate old 2-tuples
+            rv,origin,old = ( rvo + (False,) ) if len(rvo) == 2 else rvo
+            rs = vdb.register.register_size(name)
+#            print(f"{rv=}")
+#            print(f"{rs=}")
+            if( rs is not None and rv is not None ):
+                mask = ( 1 << rs ) - 1
+                rv &= mask
+#            print(f"{rv=}")
+            return ( rv, rname, old )
+        return ( altval, name, False )
 
     def merge( self, other, origin = None ):
-        for n,(v,o) in other.values.items():
+        for n,rvo in other.values.items():
+            if( len(rvo) == 2 ):
+                v,o,old = rvo[0],rvo[1],False
+            else:
+                v,o,old = rvo
             if( origin is not None ):
                 o = origin
-            self.set( n, v, origin=o )
+            self.set( n, v, origin=o, stale=old )
 
     def copy( self, other, rlist ):
         for rn in rlist:
-            rv,rn,origin = other.get( rn )
+            rv,rn,old = other.get( rn )
             if( rv is not None ):
-                self.set( rn,rv,origin )
+                self.set( rn, rv, remove_alts = False, origin = "copy", stale = old )
 
     def remove( self, rname ):
         for rname in reg_alts(rname):
             self.values.pop(rname,None)
 
+    # An instruction just deduced (re-)computed all the registers it wrote,
+    # so whatever staleness they carried in (from a re-seeded clone) no
+    # longer applies — a value an instruction writes is fresh by definition.
+    def clear_stale( self ):
+        for n,rvo in self.values.items():
+            if( len(rvo) > 2 and rvo[2] ):
+                self.values[n] = ( rvo[0], rvo[1], False )
+
     def __str__( self ):
         ret = "{"
-        for r,(v,o) in self.values.items():
+        for r,rvo in self.values.items():
+            v,o = rvo[0],rvo[1]
+            if( len(rvo) > 2 and rvo[2] ):
+                o += "?"
             ret += f"{r}={v:#0x}@{o},"
         ret += "}"
         return ret
@@ -556,6 +575,7 @@ class asm_arg_base( ):
         self.register = None
         self.immediate = None
         self.immediate_hex = False
+        self.immediate_str = None
         self.dereference = None
         self.prefix = None
         self.offset = None
@@ -635,7 +655,11 @@ class asm_arg_base( ):
     # XXX At the moment we do not support prefixes
     # In case we read the value from memory, the second tuple element contains its address
     def value( self, registers, target = None ):
+        # Returns ( value, addr, stale ). value/addr as before; stale is True
+        # when the register value this came from was marked as deduced from an
+        # outdated seed (vdb-asm-stale-mark) so the renderer can show a '?'.
         prefixval = 0
+        stale = False
         if( self.prefix is not None ):
             preg = self.prefix + "_base"
             pv = vdb.register.read(preg)
@@ -652,7 +676,7 @@ class asm_arg_base( ):
 #            registers.dump()
 #            print(f"{self.register=}")
 
-            val,_,_ = registers.get( self.register )
+            val,_,stale = registers.get( self.register )
 #            print(f"{val=}")
 #            print("self.prefix = '%s'" % (self.prefix,) )
 #            print("self.register = '%s'" % (self.register,) )
@@ -667,7 +691,7 @@ class asm_arg_base( ):
                     if( isinstance(self.offset,str) ):
                         ofreg,_,_ = registers.get( self.offset )
                         if( ofreg is None ):
-                            return (None,None)
+                            return (None,None,False)
                         val += ofreg
                     else:
                         val += self.offset
@@ -702,20 +726,24 @@ class asm_arg_base( ):
                                 dval = int.from_bytes( bytes( dval ), "little" )
                             except (ValueError, TypeError):
                                 dval = None
-                    return self._fixup_values( dval, val )
-            return self._fixup_values( val, None )
+                    dval2,val2 = self._fixup_values( dval, val )
+                    return ( dval2, val2, stale )
+            dval2,val2 = self._fixup_values( val, None )
+            return ( dval2, val2, stale )
 
         if( self.immediate is not None ):
             if( not isinstance(self.immediate,int) ):
                 # Float immediate (vcmpe.f32 s0, #0.0) — cannot be
                 # simulated, act like an unknown value
-                return self._fixup_values( None, None )
-            return self._fixup_values( self.immediate + prefixval, None )
+                return ( None, None, False )
+            iv,_ = self._fixup_values( self.immediate + prefixval, None )
+            return ( iv, None, False )
 
         if( self.jmp_target is not None ):
-            return self._fixup_values( self.jmp_target + prefixval, None )
+            jt,_ = self._fixup_values( self.jmp_target + prefixval, None )
+            return ( jt, None, False )
 
-        return self._fixup_values( None, None )
+        return ( None, None, False )
 
 
     def __repr__( self ):
@@ -902,7 +930,7 @@ class instruction_base( abc.ABC ):
             self.add_extra(f"{name} {prs}")
             args = ""
             for a in self.arguments:
-                av,aa = a.value(prs)
+                av,aa,_ = a.value(prs)
                 if( av is not None ):
                     av = f"{av:#0x}"
                 if( aa is not None ):
@@ -3124,13 +3152,20 @@ def parse_from_gdb( arg, fakedata = None, arch = None, fakeframe = None, cached 
 
     if( ret is not None and fakedata is None ):
         ret.frame = frame
-        ret = fix_marker(ret,arg,frame,do_flow)
         if( needs_reflow ):
-            register_flow(ret,frame,key)
-            for i in ret.instructions:
-                if( i.marked ):
-                    ret.last_marker_addr = i.address
-                    break
+            # Re-run the flow on the CACHED listing from the PREVIOUS run's
+            # deduced state (kept in initial_registers) and reseed from the
+            # real registers at the currently marked instruction. Keep the
+            # marker where it is: fix_marker would rewrite every
+            # instruction's reference list (losing the flow-computed
+            # annotations) and the flow re-merges the real registers at the
+            # marked instruction anyway. Values before the marker are
+            # re-simulated from the old seed and get the stale mark
+            # (vdb-asm-stale-mark); from the marker on they are fresh.
+            register_flow(ret,frame,key, reseed_from = int(live_pc))
+            ret.last_marker_addr = int(live_pc)
+            return ret
+        ret = fix_marker(ret,arg,frame,do_flow)
         return ret
     ret = listing()
     ret.frame = frame
@@ -3282,7 +3317,7 @@ def short_color( symbol ):
     symbol = vdb.color.concat( [ vdb.color.colorl( symbol[0],color_var.value) , "@" , "@".join(symbol[1:]) ] )
     return symbol
 
-def extra_info( vname, spc, addr, extra ):
+def extra_info( vname, spc, addr, extra, stale = False ):
     symbol = ""
     if( vname is None ):
         _,_,symbol = vdb.memory.get_gdb_sym( addr )
@@ -3302,11 +3337,17 @@ def extra_info( vname, spc, addr, extra ):
             spc += "@"
         extra.value += ",access"
         addrstr,pure = vdb.pointer.chain( addr, 32, 1, True, 1, False, asm_tailspec.value, do_annotate = False )
+        if( stale ):
+            # drop the separator tail, keep only the leading char + '?':
+            # '%=0x4' -> '%?0x4', '@0x1000' -> '@?0x1000'
+            spc = spc[0] + "?"
         if( not pure ):
             return (symbol, vdb.color.concat( [ vname, symbol ,spc , addrstr] ) )
         extra.value += ",pure"
     else:
         addrstr = f"{addr:#0x}"
+        if( stale ):
+            spc = spc[0] + "?"
 
     return (symbol, vdb.color.concat( [ vname ,symbol ,spc , vdb.color.colorl(addrstr,color_location.value) ] ) )
 
@@ -3321,13 +3362,20 @@ def current_registers( frame ):
 
 
 
-def register_flow( lng, frame : "gdb frame", key = None ):
-    vdb.log(f"register_flow( {lng=}, {frame=}, {key=})",level=4)
+def register_flow( lng, frame : "gdb frame", key = None, reseed_from = None ):
+    vdb.log(f"register_flow( {lng=}, {frame=}, {key=})" if reseed_from is None else f"register_flow( {lng=}, {frame=}, {key=}, reseed_from={reseed_from:#0x} )",level=4)
     global flow_vtable
     if( len(flow_vtable) == 0 ):
         gen_vtable()
     if( len( lng.instructions) == 0 ):
         return None
+    # Reseed mode (vdb-asm-flow-reseed): the flow starts from a clone of the
+    # PREVIOUS run's deduced state and the old marker is known. Everything
+    # the flow deduces up to the old marker was computed from the previous,
+    # now outdated seed — mark those values stale (vdb-asm-stale-mark) so
+    # they render with a '?'. Values written at or after the marker (or
+    # known to be real) are fresh by definition.
+    mark_stale = reseed_from is not None and stale_mark.value
     # Real register values recorded at PCs we previously stopped at
     # (vdb-asm-seen-registers). Popped as the flow reaches them: the values
     # were only true at that one pass, so a later loop iteration must not
@@ -3359,6 +3407,15 @@ def register_flow( lng, frame : "gdb frame", key = None ):
 #    print("lng.var_addresses = '%s'" % (lng.var_addresses,) )
     # Try to follow execution path to figure out possible register values (and maybe later flags)
     possible_registers = lng.initial_registers.clone()
+    # Reseed mode: the flow starts from the PREVIOUS run's deduced state.
+    # Everything in it was simulated from the old seed; everything the flow
+    # re-deduces up to the (now new) marker is re-simulated from those old
+    # values. So the entire starting state is marked stale — instructions
+    # only clear the mark on the registers they actually recompute, and
+    # the real register values merged at the marker (cr/seen) are fresh.
+    if( mark_stale ):
+        for n,rvo in possible_registers.values.items():
+            possible_registers.values[n] = ( rvo[0], rvo[1], True )
 #    print("possible_registers = '%s'" % (possible_registers,) )
     possible_flags = flag_set()
 
@@ -3372,6 +3429,7 @@ def register_flow( lng, frame : "gdb frame", key = None ):
 
     passlimit = 2
     next = None
+    final_state = None
 
     # XXX make it perhaps possible to pre-populate it by an option so we can disable handling this way?
     unhandled_mnemonics = set()
@@ -3434,7 +3492,28 @@ def register_flow( lng, frame : "gdb frame", key = None ):
         if( sv is not None ):
             possible_registers.merge( sv, origin = "seen" )
 
-        if( ins.last_seen_registers is not None ):
+        # Reseed mode: the flow re-runs on the CACHED listing, so the marker
+        # still points at the OLD stopped instruction, but the user is now
+        # elsewhere (reseed_from). Redirect the real-register/flag merge from
+        # the old marker to reseed_from: that is where execution actually
+        # stopped, so those values are the only fresh ones. Consumed once.
+        if( reseed_from is not None and ins.address == reseed_from ):
+            cf = current_arch.current_flags(frame)
+            if( cf is not None ):
+                possible_flags.merge(cf)
+            cr = current_registers(frame)
+            possible_registers.merge(cr)
+            ins.last_seen_registers = possible_registers.clone()
+            if( mark_stale ):
+                possible_registers.clear_stale()
+            reseed_from = None
+
+        # In reseed mode the old marker's saved snapshot is from the PREVIOUS
+        # run (pre-reseed values) — merging it here would overwrite the
+        # re-simulated state with values that are only true once the flow
+        # reaches the reseed point. Skip it until (and unless) this pass has
+        # passed the reseed point.
+        if( reseed_from is None and ins.last_seen_registers is not None ):
             ls = register_set()
             ls.merge( ins.last_seen_registers, origin = "last_seen" )
             ls.merge(possible_registers)
@@ -3450,8 +3529,10 @@ def register_flow( lng, frame : "gdb frame", key = None ):
                 possible_flags.merge(cf)
             cr = current_registers(frame)
             if( debug_registers.value ):
-                for r,(v,o) in cr.values.items():
-                    ov,an,origin = possible_registers.get(r)
+                for r,(v,o,_) in cr.values.items():
+                    ov,an,_ = possible_registers.get(r)
+                    ovp = possible_registers.values.get(an)
+                    origin = ovp[1] if ovp is not None else None
                     if( ov is not None and v != ov ):
                         ins.add_extra( f"Real register {r} has real value {v:#0x} from {o} but we deduced {ov:#0x} for {an} from {origin}")
 #                        print( f"Real register {r} has real value {v:#0x} from {o} but we deduced {ov:#0x} for {an} from {origin}")
@@ -3462,6 +3543,13 @@ def register_flow( lng, frame : "gdb frame", key = None ):
             # re-run of the flow can reseed from them
             if( seen_registers.value and key is not None ):
                 record_seen_registers( key, ins.address, cr )
+            # Reseed mode: real registers were just merged at the marker, so
+            # from here on everything the flow deduces is fresh. Clear the
+            # stale mark on the running state; the possible_* sets appended
+            # before the marker keep their mark (they were simulated from an
+            # older seed).
+            if( mark_stale ):
+                possible_registers.clear_stale()
 
         # XXX Refactor to have the register setting etc. just once
         # Check if we have a special function handling more than the basics
@@ -3499,6 +3587,9 @@ def register_flow( lng, frame : "gdb frame", key = None ):
 
         if( fun is not None ):
             possible_registers, possible_flags = maybe_execute( ins, fun, possible_registers, possible_flags )
+            # Keep the last valid running state; after the flowstack
+            # exhausts, possible_registers is the popped sentinel (None).
+            final_state = possible_registers.clone()
         # There is none, check if there is any that can be synthesized from the table
         else:
             if( ins.mnemonic not in unhandled_mnemonics ):
@@ -3623,10 +3714,12 @@ def register_flow( lng, frame : "gdb frame", key = None ):
                     # the override set is a special one that can be used by the register flow mechanism to override
                     # things used here to display some extra info
                     if( ins.override_register_set is not None ):
-                        argval,argaddr = arg.value(ins.override_register_set,target)
+                        argval,argaddr,argstale = arg.value(ins.override_register_set,target)
+                    else:
+                        argstale = False
                     if( argval is None ):
                         for prs in reversed(regset):
-                            argval,argaddr= arg.value(prs,target)
+                            argval,argaddr,argstale = arg.value(prs,target)
                             if( argval is not None or argaddr is not None ):
                                 break
                     addr = argaddr
@@ -3662,7 +3755,7 @@ def register_flow( lng, frame : "gdb frame", key = None ):
                             if( argval is not None ):
                                 if( "=" in arg.argspec and argval not in printed_addrs ):
                                     printed_addrs.add(argval)
-                                    _,ei = extra_info( av, "=", argval, extra )
+                                    _,ei = extra_info( av, "=", argval, extra, stale = argstale )
                                     ins_references.append( ei )
 #                                    ins_references.append(  vdb.color.color(av,color_var.value) + "=" + vdb.color.color(val,color_location.value) )
                     # No address means its the value of a register or result of an operation
@@ -3679,7 +3772,7 @@ def register_flow( lng, frame : "gdb frame", key = None ):
                                         av = av[1:-1]
                                 ins.target_name = None
                                 extra.value += f", av={av}"
-                            sym,ei = extra_info( av, "%=", argval, extra )
+                            sym,ei = extra_info( av, "%=", argval, extra, stale = argstale )
                             ins_references.append( ei )
                             if( sym is not None and len(sym) != 0 ):
                                 ins.target_name = None # The plaintext name has been replaced by the symbol expression
@@ -3706,7 +3799,10 @@ def register_flow( lng, frame : "gdb frame", key = None ):
                             else:
                                 if( not arg.immediate ):
                                     fav = f"{argval:#0x}"
-                                    ins_references.append( "%=" + vdb.color.color(fav,color_location.value) )
+                                    sep = "%="
+                                    if( argstale ):
+                                        sep = "%?"
+                                    ins_references.append( sep + vdb.color.color(fav,color_location.value) )
                 except:
                     extra.value += "EXCEPTION"
                     vdb.print_exc()
@@ -3771,6 +3867,15 @@ def register_flow( lng, frame : "gdb frame", key = None ):
 
     # Flow is considered done, collect all info about wheere something loads from and check if its an instruction
     # XXX Check performance of everything
+    # Persist the deduced state: the next (re)run of the flow — notably the
+    # reseed path (vdb-asm-flow-reseed) — starts from a clone of
+    # initial_registers, so it must see what THIS run deduced, not the parse
+    # stage's seed. final_state is the last valid running state captured in
+    # the loop; possible_registers itself may be None here (the flowstack
+    # exhaustion sentinel pop overwrites it), so never use it directly.
+    if( reseed_from is None and final_state is not None ):
+        lng.initial_registers.merge( final_state )
+
     # Now that we have the flow, go through all instructions again and figure out if any of htem loads something
     for ins in lng.instructions:
         for lfrm in ins.loads_from:

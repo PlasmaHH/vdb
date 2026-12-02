@@ -171,6 +171,8 @@ class asm_arg(vdb.asm.asm_arg_base):
             if( arg.startswith("#0x") ):
                 self.immediate = vdb.util.xint(arg[1:])
                 self.immediate_hex = True
+                # remember the exact printed form for __str__ round-trip
+                self.immediate_str = arg
             else:
                 # float literals ("#0.0" from vmov.s — real ARM binaries):
                 # keep the value so the _check() reassembly round-trips; the
@@ -197,7 +199,14 @@ class asm_arg(vdb.asm.asm_arg_base):
             if( offset_pos is not None ):
                 self.offset = arg[offset_pos]
                 if( self.offset.startswith("#") ):
-                    self.offset = int(self.offset[1:])
+                    # gdb prints decimal; 0x-prefixed also possible.
+                    # NOTE: do NOT use vdb.util.xint here — it tries base 16
+                    # first and would turn "#120" into 0x120.
+                    o = self.offset[1:]
+                    if( o.lower().startswith("0x") or o.startswith("-0x") ):
+                        self.offset = int(o,16)
+                    else:
+                        self.offset = int(o)
             if( shift_pos is not None ):
                 self.offset_shift = arg[shift_pos]
                 self.offset_shift = self.shift_map.get(self.offset_shift)
@@ -235,6 +244,7 @@ class asm_arg(vdb.asm.asm_arg_base):
                 ret += ", " + self.add_register
             if( self.offset is not None ):
                 if( isinstance(self.offset,int) ):
+                    # gdb prints numeric memory offsets as (signed) decimal
                     ret += ", #" + str(self.offset)
                 else:
                     ret += ", " + self.offset
@@ -245,7 +255,15 @@ class asm_arg(vdb.asm.asm_arg_base):
             ret += self.register
         if( self.immediate is not None ):
             if( self.immediate_hex ):
-                ret += f"${self.immediate:#0x}"
+                # gdb (and the mock data) show hex immediates as "#0x…" —
+                # keep the round-trip check happy, unlike x86 AT&T "$".
+                # Prefer the exact printed form (keeps leading zeros like
+                # "#0x0020"); fall back to a formatted value when the arg
+                # was filled in by capstone rather than parsed from text.
+                if( self.immediate_str is not None ):
+                    ret += self.immediate_str
+                else:
+                    ret += f"#{self.immediate:#0x}"
             else:
                 ret += f"#{self.immediate}"
         if( self.jmp_target is not None ):
@@ -536,6 +554,15 @@ class instruction( vdb.asm.instruction_base ):
             return
         for arg, op in zip( self.arguments, cs.operands ):
             try:
+                # Type-mismatch guard: the text parser committed this operand to
+                # a definite kind (immediate / register / memory) but capstone
+                # decoded a different kind — the bytes do not back up the text
+                # (hand-crafted mock data). Never clobber a committed field.
+                if( ( op.type == capstone.CS_OP_REG and arg.immediate is not None and arg.register is None )
+                    or ( op.type == capstone.CS_OP_IMM and arg.register is not None )
+                    or ( op.type == capstone.CS_OP_MEM and not arg.dereference ) ):
+                    vdb.log(f"capstone: {self.mnemonic} @ {self.address:#x}: operand type mismatch (text vs capstone), keeping text parsing",level=lvl)
+                    continue
                 if( op.type == capstone.CS_OP_REG ):
                     rname = cs.reg_name( op.reg )
                     if( arg.register is not None and arg.register != rname ):
@@ -587,12 +614,12 @@ def _extract_args_23( ins, possible_registers ):
     if( len(ins.arguments) == 2 ):
         # "ands r0, r1" / "orrs r0, #5": first operand is both destination and left
         dest    = ins.arguments[0]
-        left,_  = dest.value( possible_registers )
-        right,_ = ins.arguments[1].value( possible_registers )
+        left,_,_ =  dest.value( possible_registers )
+        right,_,_ =  ins.arguments[1].value( possible_registers )
     else: # assumed 3 (or more; the trailing shift operand is ignored here)
         dest    = ins.arguments[0]
-        left,_  = ins.arguments[1].value( possible_registers )
-        right,_ = ins.arguments[2].value( possible_registers )
+        left,_,_ =  ins.arguments[1].value( possible_registers )
+        right,_,_ =  ins.arguments[2].value( possible_registers )
     return (dest,left,right)
 
 def _format_unknown( msg, *args ):
@@ -786,7 +813,7 @@ def vt_flow_it( ins, frame, possible_registers, possible_flags , executes ):
 def vt_flow_uxth( ins, frame, possible_registers, possible_flags , executes ):
 
     dreg = arm_reg_name( ins.arguments[0].register )
-    right,_ = ins.arguments[1].value( possible_registers )
+    right,_,_ =  ins.arguments[1].value( possible_registers )
 
     extext = f"Unsigned Extend Halfword, sets the higher 16 bits to 0"
     # XXX Rotation is not yet implemented
@@ -803,7 +830,7 @@ def vt_flow_uxth( ins, frame, possible_registers, possible_flags , executes ):
 def vt_flow_rev( ins, frame, possible_registers, possible_flags , executes ):
     # byte reverse
     dreg = arm_reg_name( ins.arguments[0].register )
-    right,_ = ins.arguments[1].value( possible_registers )
+    right,_,_ =  ins.arguments[1].value( possible_registers )
     base = ins.base_mnemonic
 
     if( base == "rev16" ):
@@ -859,7 +886,7 @@ def vt_flow_uxt( ins, frame, possible_registers, possible_flags , executes ):
     # uxtb / sxtb / uxth / sxth — byte/halfword sign/zero extends
     dreg = arm_reg_name( ins.arguments[0].register )
     base = ins.base_mnemonic
-    right,_ = ins.arguments[1].value( possible_registers )
+    right,_,_ =  ins.arguments[1].value( possible_registers )
 
     extext = f"{base}: {vdb.asm.format_unknown(right)} extended to 32 bits"
     if( right is not None ):
@@ -922,8 +949,8 @@ def vt_flow_mul( ins, frame, possible_registers, possible_flags , executes ):
     # mul r0, r1, r2: r0 = r1 * r2 (low 32 bits, does not affect flags)
     to = ins.arguments[0]
     dreg = arm_reg_name( to.register )
-    left,_  = ins.arguments[1].value( possible_registers )
-    right,_ = ins.arguments[2].value( possible_registers )
+    left,_,_ =  ins.arguments[1].value( possible_registers )
+    right,_,_ =  ins.arguments[2].value( possible_registers )
 
     extext = f"Multiply {vdb.asm.format_unknown(left)} by {vdb.asm.format_unknown(right,'{}')}, storing the low 32 bits in {to}"
     if( left is not None and right is not None ):
@@ -940,8 +967,8 @@ def vt_flow_smull( ins, frame, possible_registers, possible_flags , executes ):
     # smull r8, r9, r8, r5: 64-bit signed multiply, low word in arg0, high in arg1
     lo = arm_reg_name( ins.arguments[0].register )
     hi = arm_reg_name( ins.arguments[1].register )
-    left,_  = ins.arguments[2].value( possible_registers )
-    right,_ = ins.arguments[3].value( possible_registers )
+    left,_,_ =  ins.arguments[2].value( possible_registers )
+    right,_,_ =  ins.arguments[3].value( possible_registers )
 
     extext = f"64-bit multiply of {vdb.asm.format_unknown(left)} by {vdb.asm.format_unknown(right,'{}')}"
     if( left is not None and right is not None ):
@@ -964,8 +991,8 @@ def vt_flow_umull( ins, frame, possible_registers, possible_flags , executes ):
     # umull r8, r9, r8, r5: 64-bit unsigned multiply
     lo = arm_reg_name( ins.arguments[0].register )
     hi = arm_reg_name( ins.arguments[1].register )
-    left,_  = ins.arguments[2].value( possible_registers )
-    right,_ = ins.arguments[3].value( possible_registers )
+    left,_,_ =  ins.arguments[2].value( possible_registers )
+    right,_,_ =  ins.arguments[3].value( possible_registers )
 
     extext = f"64-bit unsigned multiply of {vdb.asm.format_unknown(left)} by {vdb.asm.format_unknown(right,'{}')}"
     if( left is not None and right is not None ):
@@ -984,8 +1011,8 @@ def vt_flow_udiv( ins, frame, possible_registers, possible_flags , executes ):
     # udiv r9, r5, r6: r9 = r5 / r6 (unsigned); 0 if divisor is 0
     to = ins.arguments[0]
     dreg = arm_reg_name( to.register )
-    left,_  = ins.arguments[1].value( possible_registers )
-    right,_ = ins.arguments[2].value( possible_registers )
+    left,_,_ =  ins.arguments[1].value( possible_registers )
+    right,_,_ =  ins.arguments[2].value( possible_registers )
 
     extext = f"Unsigned divide {vdb.asm.format_unknown(left)} by {vdb.asm.format_unknown(right,'{}')}, storing it in {to}"
     if( left is not None and right is not None ):
@@ -1008,8 +1035,8 @@ def vt_flow_sdiv( ins, frame, possible_registers, possible_flags , executes ):
     # sdiv r9, r5, r6: r9 = r5 / r6 (signed, truncates toward zero); 0 if divisor 0
     to = ins.arguments[0]
     dreg = arm_reg_name( to.register )
-    left,_  = ins.arguments[1].value( possible_registers )
-    right,_ = ins.arguments[2].value( possible_registers )
+    left,_,_ =  ins.arguments[1].value( possible_registers )
+    right,_,_ =  ins.arguments[2].value( possible_registers )
 
     extext = f"Signed divide {vdb.asm.format_unknown(left)} by {vdb.asm.format_unknown(right,'{}')}, storing it in {to}"
     if( left is not None and right is not None ):
@@ -1045,11 +1072,11 @@ def vt_flow_bic( ins, frame, possible_registers, possible_flags , executes ):
 
     # bic r1,r2 is the same as bic r1,r1,r2
     if( len(ins.arguments) <= 2 ):
-        valleft,_ = ins.arguments[0].value( possible_registers )
-        valright,_ = ins.arguments[1].value( possible_registers )
+        valleft,_,_ =  ins.arguments[0].value( possible_registers )
+        valright,_,_ =  ins.arguments[1].value( possible_registers )
     else:
-        valleft,_ = ins.arguments[1].value( possible_registers )
-        valright,_ = ins.arguments[2].value( possible_registers )
+        valleft,_,_ =  ins.arguments[1].value( possible_registers )
+        valright,_,_ =  ins.arguments[2].value( possible_registers )
 
     if( len(ins.arguments) > 3 ):
         ins.add_extra("UNHANDLED SHIFT")
@@ -1077,7 +1104,7 @@ def vt_flow_bic( ins, frame, possible_registers, possible_flags , executes ):
     return (possible_registers,possible_flags)
 
 def vt_flow_ldr( ins, frame, possible_registers, possible_flags , executes ):
-    val,addr = ins.arguments[1].value( possible_registers )
+    val,addr,_ = ins.arguments[1].value( possible_registers )
     possible_registers.set( ins.arguments[0].register, val ,origin="flow_ldr" )
 
     post_text = ""
@@ -1091,8 +1118,8 @@ def vt_flow_ldr( ins, frame, possible_registers, possible_flags , executes ):
 #        print(f"{val=}")
 #        print(f"{addr=}")
         # XXX Verify these calculations
-        val,addr = ins.arguments[1].value( possible_registers )
-        addval,_ = ins.arguments[2].value( possible_registers )
+        val,addr,_ = ins.arguments[1].value( possible_registers )
+        addval,_,_ =  ins.arguments[2].value( possible_registers )
         # Since its dereferencing, the addr is the one we are looking for as the value of the register
         if( addr is None ):
             possible_registers.set( ins.arguments[1].register, addr )
@@ -1113,15 +1140,15 @@ def vt_flow_ldr( ins, frame, possible_registers, possible_flags , executes ):
     return (possible_registers,possible_flags)
 
 def vt_flow_str( ins, frame, possible_registers, possible_flags , executes ):
-    rval,_ = ins.arguments[0].value( possible_registers )
-    val,addr = ins.arguments[1].value( possible_registers )
+    rval,_,_ =  ins.arguments[0].value( possible_registers )
+    val,addr,_ = ins.arguments[1].value( possible_registers )
 
     if( len(ins.arguments) == 3 ):
         # XXX Verify these calculations
 #        print(f"{ins.arguments[1]=}")
 #        print(f"{ins.arguments[2]=}")
-        val,addr = ins.arguments[1].value( possible_registers )
-        addval,_ = ins.arguments[2].value( possible_registers )
+        val,addr,_ = ins.arguments[1].value( possible_registers )
+        addval,_,_ =  ins.arguments[2].value( possible_registers )
         # XXX Cannot handle yet str  r3, [r2, #16]!
         # yes the one with the bang
         if( addr is None  or addval is None):
@@ -1133,7 +1160,7 @@ def vt_flow_str( ins, frame, possible_registers, possible_flags , executes ):
     return (possible_registers,possible_flags)
 
 def vt_flow_stmdb( ins, frame, possible_registers, possible_flags , executes ):
-    target,_ = ins.arguments[0].value( possible_registers )
+    target,_,_ =  ins.arguments[0].value( possible_registers )
     # ! version writes back the value
     extext = _format_unknown( "Store Multiple Decrement Before stores the registers {0} in memory starting at {1} and decremented each step. Same as push.", ( str(ins.arguments[1:]),"" ), ( target, "{:#0x}") )
 
@@ -1342,7 +1369,7 @@ def vt_flow_neg( ins, frame, possible_registers, possible_flags , executes ):
     dreg = arm_reg_name( to.register )
     base = ins.base_mnemonic
 
-    val,_ = ins.arguments[1].value( possible_registers )
+    val,_,_ =  ins.arguments[1].value( possible_registers )
 
     extext = f"Negate {vdb.asm.format_unknown(val)}, storing it in {to}"
     ftext = ""
@@ -1371,8 +1398,8 @@ def vt_flow_rsbs( ins, frame, possible_registers, possible_flags , executes ):
     dreg = arm_reg_name( to.register )
     base = ins.base_mnemonic
 
-    left,_  = ins.arguments[1].value( possible_registers )
-    right,_ = ins.arguments[2].value( possible_registers )
+    left,_,_ =  ins.arguments[1].value( possible_registers )
+    right,_,_ =  ins.arguments[2].value( possible_registers )
 
     extext = f"Reverse subtract: subtracting {vdb.asm.format_unknown(left)} from {vdb.asm.format_unknown(right,'{}')}, storing it in {to}"
 
@@ -1403,12 +1430,12 @@ def vt_flow_mov( ins, frame, possible_registers, possible_flags , executes ):
     dreg = arm_reg_name( to.register )
     base = ins.base_mnemonic
 
-    frmval,_ = frm.value( possible_registers )
+    frmval,_,_ =  frm.value( possible_registers )
 
     if( frm.immediate is not None and base == "movt" ):
         # movt: set the high 16 bits to the immediate, leave the low 16 bits
         # (of the current value) untouched — an OR with the upper half.
-        existing,_,_ = possible_registers.get( dreg )
+        existing,_,_ =  possible_registers.get( dreg )
         basev = existing if( existing is not None ) else 0
         frmval = ( ( basev & 0xffff ) | ( ( frmval & 0xffff ) << 16 ) ) & 0xffffffff
 

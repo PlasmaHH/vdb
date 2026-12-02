@@ -413,7 +413,7 @@ class instruction( vdb.asm.instruction_base ):
                 pc_registers.set( "ip" , next_ip)
                 pc_registers.set( "pc" , next_ip)
                 # If this is of the usual type of "jmp *0xdeadbeef(%rip)" then this gets the address to jump to
-                ival,iaddr = a.value(pc_registers)
+                ival,iaddr,_ = a.value(pc_registers)
 
                 # Since its dereferenced, its the value we are after
                 if( ival is not None ):
@@ -492,6 +492,15 @@ class instruction( vdb.asm.instruction_base ):
             return
         for arg, op in zip( self.arguments, cs.operands ):
             try:
+                # Type-mismatch guard: the text parser committed this operand to
+                # a definite kind but capstone decoded a different kind — the
+                # bytes do not back up the text (hand-crafted mock data). Never
+                # clobber a committed field.
+                if( ( op.type == capstone.CS_OP_REG and arg.immediate is not None and arg.register is None )
+                    or ( op.type == capstone.CS_OP_IMM and arg.register is not None )
+                    or ( op.type == capstone.CS_OP_MEM and not arg.dereference ) ):
+                    vdb.log(f"capstone: {self.mnemonic} @ {self.address:#x}: operand type mismatch (text vs capstone), keeping text parsing",level=lvl)
+                    continue
                 if( op.type == capstone.CS_OP_REG ):
                     arg.register = cs.reg_name( op.reg )
                 elif( op.type == capstone.CS_OP_IMM ):
@@ -608,9 +617,9 @@ def vt_flow_set( ins, frame, possible_registers, possible_flags , executes ):
     val = 1 if taken else 0
     bs = vdb.register.register_size( dreg )
     if( parent is not None ):
-        pv,_,_ = possible_registers.get( parent )
+        pv,_,_ =  possible_registers.get( parent )
         if( pv is None ):
-            pv,_,_ = possible_registers.get( dreg )
+            pv,_,_ =  possible_registers.get( dreg )
         if( pv is None ):
             possible_registers.set( parent, None, origin = "flow_set" )
             ins.add_explanation(f"Condition ({extrastring.strip()}) is {'true' if taken else 'false'}: sets {dreg} to {val} (upper bytes unknown)")
@@ -638,7 +647,7 @@ def vt_flow_push( ins, frame, possible_registers, possible_flags , executes ):
         possible_registers.set(rname,vl,origin="flow_push")
 
     if( vdb.asm.vdb.asm.asm_explain.value ):
-        pval,_ = ins.arguments[0].value(possible_registers)
+        pval,_,_ =  ins.arguments[0].value(possible_registers)
         if( pval is not None ):
             vls=f"({pval:#0x})"
         else:
@@ -680,8 +689,8 @@ def vt_flow_mov( ins, frame, possible_registers, possible_flags , executes ):
     frm = ins.arguments[0]
     to  = ins.arguments[1]
 
-    frmval,_ = frm.value( possible_registers )
-    toval,toloc = to.value( possible_registers )
+    frmval,_,_ =  frm.value( possible_registers )
+    toval,toloc,_ = to.value( possible_registers )
     # the new register value will...
     if( not to.dereference ):
         # We ignore any (initial frame setup) move of rsp to rbp to keep the value intact
@@ -732,7 +741,7 @@ def vt_flow_mov( ins, frame, possible_registers, possible_flags , executes ):
 def vt_flow_jmp( ins, frame, possible_registers, possible_flags , executes ):
     # XXX If target of the jmp is dynamic we might want to (re)calculate it here
     # no flags affected
-    tgtv,_ = ins.arguments[0].value( possible_registers )
+    tgtv,_,_ =  ins.arguments[0].value( possible_registers )
     if( tgtv is not None ):
         ins.targets.add(tgtv)
     ins.add_explanation("Jumps to the specified target address")
@@ -751,7 +760,7 @@ def _operand_value( arg, possible_registers ):
     # setting %eax removes %rax from the set (register_set.set pops
     # all alt sizes), so a later %al read would be unknown even though
     # the full-size value is right there.
-    val,_ = arg.value( possible_registers )
+    val,_,_ =  arg.value( possible_registers )
     if( val is None and arg.register is not None ):
         for parent in vdb.asm.reg_alts( arg.register ):
             if( parent != arg.register ):
@@ -762,8 +771,8 @@ def _operand_value( arg, possible_registers ):
     return val
 
 def vt_flow_shl( ins, frame, possible_registers, possible_flags , executes ):
-    shifts,_ = ins.arguments[0].value( possible_registers )
-    tgtv,_ = ins.arguments[1].value( possible_registers )
+    shifts,_,_ =  ins.arguments[0].value( possible_registers )
+    tgtv,_,_ =  ins.arguments[1].value( possible_registers )
 
     bs = _shift_width( ins )
     if( tgtv is not None and shifts is not None ):
@@ -776,8 +785,8 @@ def vt_flow_shl( ins, frame, possible_registers, possible_flags , executes ):
     return ( possible_registers, possible_flags )
 
 def vt_flow_shr( ins, frame, possible_registers, possible_flags , executes ):
-    shifts,_ = ins.arguments[0].value( possible_registers )
-    tgtv,_ = ins.arguments[1].value( possible_registers )
+    shifts,_,_ =  ins.arguments[0].value( possible_registers )
+    tgtv,_,_ =  ins.arguments[1].value( possible_registers )
 
     bs = _shift_width( ins )
     if( tgtv is not None and shifts is not None ):
@@ -790,8 +799,8 @@ def vt_flow_shr( ins, frame, possible_registers, possible_flags , executes ):
     return ( possible_registers, possible_flags )
 
 def vt_flow_sar( ins, frame, possible_registers, possible_flags , executes ):
-    shifts,_ = ins.arguments[0].value( possible_registers )
-    tgtv,_ = ins.arguments[1].value( possible_registers )
+    shifts,_,_ =  ins.arguments[0].value( possible_registers )
+    tgtv,_,_ =  ins.arguments[1].value( possible_registers )
 
     bs = _shift_width( ins )
     if( tgtv is not None and shifts is not None ):
@@ -811,8 +820,8 @@ def vt_flow_sar( ins, frame, possible_registers, possible_flags , executes ):
     return ( possible_registers, possible_flags )
 
 def vt_flow_ror( ins, frame, possible_registers, possible_flags , executes ):
-    shifts,_ = ins.arguments[0].value( possible_registers )
-    tgtv,_ = ins.arguments[1].value( possible_registers )
+    shifts,_,_ =  ins.arguments[0].value( possible_registers )
+    tgtv,_,_ =  ins.arguments[1].value( possible_registers )
 
     bs = _shift_width( ins )
     if( tgtv is not None and shifts is not None and 0 < shifts < bs ):
@@ -826,8 +835,8 @@ def vt_flow_ror( ins, frame, possible_registers, possible_flags , executes ):
     return ( possible_registers, possible_flags )
 
 def vt_flow_rol( ins, frame, possible_registers, possible_flags , executes ):
-    shifts,_ = ins.arguments[0].value( possible_registers )
-    tgtv,_ = ins.arguments[1].value( possible_registers )
+    shifts,_,_ =  ins.arguments[0].value( possible_registers )
+    tgtv,_,_ =  ins.arguments[1].value( possible_registers )
 
     bs = _shift_width( ins )
     if( tgtv is not None and shifts is not None and 0 < shifts < bs ):
@@ -857,8 +866,8 @@ def _addsub_flags( flag_set, a, b, bs, is_sub = False ):
     flag_set.set( "OF", overflow )
 
 def vt_flow_sub( ins, frame, possible_registers, possible_flags , executes ):
-    sub,_ = ins.arguments[0].value( possible_registers )
-    tgtv,_ = ins.arguments[1].value( possible_registers )
+    sub,_,_ =  ins.arguments[0].value( possible_registers )
+    tgtv,_,_ =  ins.arguments[1].value( possible_registers )
     possible_flags.unset( [ "CF","OF","SF","ZF","AF","PF"] )
     nv = None
     bs = _shift_width( ins )
@@ -884,8 +893,8 @@ def vt_flow_sub( ins, frame, possible_registers, possible_flags , executes ):
 
 
 def vt_flow_add( ins, frame, possible_registers, possible_flags , executes ):
-    add,_ = ins.arguments[0].value( possible_registers )
-    tgtv,_ = ins.arguments[1].value( possible_registers )
+    add,_,_ =  ins.arguments[0].value( possible_registers )
+    tgtv,_,_ =  ins.arguments[1].value( possible_registers )
     possible_flags.unset( [ "CF","OF","SF","ZF","AF","PF"] )
     nv = None
     bs = _shift_width( ins )
@@ -909,8 +918,8 @@ def vt_flow_add( ins, frame, possible_registers, possible_flags , executes ):
 
 def vt_flow_test( ins, frame, possible_registers, possible_flags , executes ):
 #    print("ins = '%s'" % (ins,) )
-    a0,_ = ins.arguments[0].value( possible_registers )
-    a1,_ = ins.arguments[1].value( possible_registers )
+    a0,_,_ =  ins.arguments[0].value( possible_registers )
+    a1,_,_ =  ins.arguments[1].value( possible_registers )
     if( ins.arguments[0].arg_string != ins.arguments[1].arg_string ):
         ins.arguments[1].argspec += "%"
 #    print("a0 = '%s'" % (a0,) )
@@ -956,8 +965,8 @@ def vt_flow_pxor( ins, frame, possible_registers, possible_flags , executes ):
     v1=None
     t = None
     if( not args[1].dereference ):
-        v0,_ = args[0].value( possible_registers )
-        v1,_ = args[1].value( possible_registers )
+        v0,_,_ =  args[0].value( possible_registers )
+        v1,_,_ =  args[1].value( possible_registers )
         if( v0 is not None and v1 is not None ):
             t = v0 ^ v1
             possible_registers.set( args[1].register, t,origin="flow_pxor" )
@@ -984,8 +993,8 @@ def vt_flow_xor( ins, frame, possible_registers, possible_flags , executes ):
     # We only do it when not writing to memory
     possible_flags.unset( [ "SF","ZF","AF","PF"] )
     if( not args[1].dereference ):
-        v0,_ = args[0].value( possible_registers )
-        v1,_ = args[1].value( possible_registers )
+        v0,_,_ =  args[0].value( possible_registers )
+        v1,_,_ =  args[1].value( possible_registers )
         if( v0 is not None and v1 is not None ):
             t = v0 ^ v1
             possible_registers.set( args[1].register, t,origin="flow_xor" )
@@ -1013,8 +1022,8 @@ def vt_flow_and( ins, frame, possible_registers, possible_flags , executes ):
     # We only do it when not writing to memory
     possible_flags.unset( [ "SF","ZF","AF","PF"] )
     if( not args[1].dereference ):
-        v0,_ = args[0].value( possible_registers )
-        v1,_ = args[1].value( possible_registers )
+        v0,_,_ =  args[0].value( possible_registers )
+        v1,_,_ =  args[1].value( possible_registers )
         if( v0 is not None and v1 is not None ):
             t = v0 & v1
             possible_registers.set( args[1].register, t ,origin="flow_and")
@@ -1033,8 +1042,8 @@ def vt_flow_or( ins, frame, possible_registers, possible_flags , executes ):
     # We only do it when not writing to memory
     possible_flags.unset( [ "SF","ZF","AF","PF"] )
     if( not args[1].dereference ):
-        v0,_ = args[0].value( possible_registers )
-        v1,_ = args[1].value( possible_registers )
+        v0,_,_ =  args[0].value( possible_registers )
+        v1,_,_ =  args[1].value( possible_registers )
         if( v0 is not None and v1 is not None ):
             t = v0 | v1
             possible_registers.set( args[1].register, t ,origin="flow_or")
@@ -1051,7 +1060,7 @@ def _vt_flow_cmovcc( flags, ins, frame, possible_registers, possible_flags ):
     tgt = ins.arguments[1]
     # AT&T: src is arguments[0], dest is arguments[1] (cmovcc src,dest)
     src = ins.arguments[0]
-    src_val,_,_ = possible_registers.get( src.register )
+    src_val,_,_ =  possible_registers.get( src.register )
     extrastring = ""
     msgstring = ""
     for flag,val in flags.items():
@@ -1146,7 +1155,7 @@ def vt_flow_movs( ins, frame, possible_registers, possible_flags , executes ):
 
 def vt_flow_neg( ins, frame, possible_registers, possible_flags , executes ):
     ins.arguments[0].target = True
-    val,_ = ins.arguments[0].value(  possible_registers )
+    val,_,_ =  ins.arguments[0].value(  possible_registers )
     possible_flags.clear() # until we properly support them its better to not leave wrongs in
     bs = _shift_width( ins, 0 )
     if( val is not None ):
@@ -1172,7 +1181,7 @@ def vt_flow_lea( ins, frame, possible_registers, possible_flags , executes ):
     # the value is unintresting, lea only computes the address
     a0.specfilter("=")
 
-    fv,fa = a0.value(possible_registers)
+    fv,fa,_ = a0.value(possible_registers)
     possible_registers.set( a1.register, None )
     if( fa is not None ):
         if( not a1.dereference and a1.register is not None):
@@ -1205,7 +1214,7 @@ def vt_flow_cmp( ins, frame, possible_registers, possible_flags , executes ):
 def vt_flow_syscall( ins, frame, possible_registers, possible_flags , executes ):
 #            print("possible_registers = '%s'" % (possible_registers,) )
 #            ins._gen_extra()
-    rax,_,_ = possible_registers.get("rax",None)
+    rax,_,_ =  possible_registers.get("rax",None)
     if( rax is not None ):
         sc = vdb.asm.get_syscall( rax )
 #                    print("rax = '%s'" % (rax,) )
@@ -1224,7 +1233,7 @@ def vt_flow_syscall( ins, frame, possible_registers, possible_flags , executes )
     return ( possible_registers, possible_flags )
 
 def vt_flow_leave( ins, frame, possible_registers, possible_flags , executes ):
-    rbp,_,_ = possible_registers.get("rbp",None)
+    rbp,_,_ =  possible_registers.get("rbp",None)
     if( rbp is not None ):
         possible_registers.set("rsp",rbp,origin="flow_leave")
     # XXX do the "pop rbp" too
@@ -1280,8 +1289,8 @@ def vt_flow_rdpid( ins, frame, possible_registers, possible_flags , executes ):
 def vt_flow_xchg( ins, frame, possible_registers, possible_flags , executes ):
     a0, a1 = ins.arguments[0], ins.arguments[1]
     if( not a0.dereference and not a1.dereference and a0.register and a1.register ):
-        v0,_ = a0.value( possible_registers )
-        v1,_ = a1.value( possible_registers )
+        v0,_,_ =  a0.value( possible_registers )
+        v1,_,_ =  a1.value( possible_registers )
         possible_registers.set( a0.register, v1, origin="flow_xchg" )
         possible_registers.set( a1.register, v0, origin="flow_xchg" )
         # xchg sets SF/ZF/AF/PF/CF of the dest (a0) to the result value

@@ -447,7 +447,7 @@ def xi( num, filter, full, events, flow, registers ):
                             nr.values[str(k)] = (int(v[0]),None)
 #                print(f"{nr=}")
 #                print(f"{nr.get('rip')=}")
-                        val = arg.value( nr )
+                        val,_,_ = arg.value( nr )
                         if( val is not None ):
 #                    print(f" MEM {arg} => {val}")
                             ist.changed_memory.append(val)
