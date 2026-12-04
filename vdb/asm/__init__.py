@@ -588,12 +588,17 @@ class asm_arg_base( ):
         self.reset_argspec()
         self.list_start = False
         self.list_end = False
+        self.parse_failed = False
         try:
             self.parse(arg)
         except:
-            vdb.print_exc()
-            print("Failed to parse " + arg)
-#            raise
+            # Unparseable operand (e.g. AVX-512 mask "{%k1}", exotic
+            # immediates): mark the arg as failed instead of printing a
+            # traceback. The instruction is then flagged unhandled (see the
+            # flow dispatch), so the sim never acts on half-parsed fields
+            # and the first-encounter log covers it for later grepping.
+            self.parse_failed = True
+            vdb.log(f"Failed to parse argument '{arg}'",level=4)
         self.arg_string = arg
         self._bitsize = vdb.register.register_size( self.register )
 
@@ -2385,7 +2390,7 @@ class fake_frame:
         return self.fake_function()
 
     def block( self ):
-        return []
+        return None
 
     def architecture( self ):
         return self.fake_architecture()
@@ -3586,10 +3591,20 @@ def register_flow( lng, frame : "gdb frame", key = None, reseed_from = None ):
             return possible_registers,possible_flags
 
         if( fun is not None ):
-            possible_registers, possible_flags = maybe_execute( ins, fun, possible_registers, possible_flags )
-            # Keep the last valid running state; after the flowstack
-            # exhausts, possible_registers is the popped sentinel (None).
-            final_state = possible_registers.clone()
+            # An operand the text parser could not understand (parse_failed)
+            # means the flow would operate on incomplete fields: treat the
+            # whole instruction as unhandled. The first-encounter log below
+            # records it so real-world gaps stay greppable.
+            if( any( a.parse_failed for a in ins.arguments ) ):
+                ins.unhandled = True
+                if( ins.mnemonic not in unhandled_mnemonics ):
+                    vdb.log(f"No flow handler for mnemonic {ins.mnemonic} @ {ins.address:#0x} (unparseable operand), instruction: {ins.args_string.strip()}",level=4)
+                    unhandled_mnemonics.add( ins.mnemonic )
+            else:
+                possible_registers, possible_flags = maybe_execute( ins, fun, possible_registers, possible_flags )
+                # Keep the last valid running state; after the flowstack
+                # exhausts, possible_registers is the popped sentinel (None).
+                final_state = possible_registers.clone()
         # There is none, check if there is any that can be synthesized from the table
         else:
             if( ins.mnemonic not in unhandled_mnemonics ):
