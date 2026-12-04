@@ -39,13 +39,13 @@ jaliases = {
         "jnb"  : "jnb",
         "jnc"  : "jnb",
         "jhi"  : "jnb",
-        "jae"  : "jna",
+        "jae"  : "jnb",
+        "ja"   : "jnb",
+        "jna"  : "jna",
         "jlo"  : "jna",
         "jlos" : "jna",
         "jbe"  : "jna",
-        "jna"  : "jna",
-        "ja"   : "ja",
-        "jnbe" : "ja",
+        "jnbe" : "jna",
         "jl"   : "jl",
         "jlt"  : "jl",
         "jnge" : "jl",
@@ -249,15 +249,14 @@ class instruction( vdb.asm.instruction_base ):
     @vdb.overrides
     # XXX We need to implement cmov here
     def executes( self, flags ):
-        # setcc: always executes, but the condition check tells us WHICH byte
-        # gets written — drive the execution marker (green=1/red=0/yellow=?)
-        # from it, matching what vt_flow_set computes
+        # setcc: ALWAYS executes — the condition only decides the value
+        # (1 or 0), never whether the instruction runs. Must return
+        # (True,True): (True,False) would make maybe_execute discard the
+        # flow's register write (the "conditional not taken" path). The
+        # X marker (green=1/red=0) is set from the condition in
+        # vt_flow_set instead (last_executed).
         if( self.mnemonic.startswith("set") ):
-            suffix = condition_key( self.mnemonic[3:] )
-            if( suffix is not None ):
-                taken,extrastring = vdb.asm.flag_check( suffix, flags, jconditions )
-                return (True,taken)
-            return (True,None)
+            return (True,True)
         # jcc: mark the condition as known so the execution X shows the
         # taken-ness; the flow (vt_flow_j) annotates and routes
         if( self.conditional_jump ):
@@ -581,6 +580,11 @@ def vt_flow_set( ins, frame, possible_registers, possible_flags , executes ):
 
     taken,extrastring = vdb.asm.flag_check( suffix, possible_flags, jconditions )
 
+    # X marker: green=condition true, red=false, yellow=? (flag unknown).
+    # executes() reports setcc as "definitely executed" (see there), so we
+    # overwrite the marker here with the actual condition value.
+    ins.last_executed = taken
+
     dest = ins.arguments[0]
     dreg = dest.register
     if( dest.dereference ):
@@ -626,8 +630,13 @@ def vt_flow_set( ins, frame, possible_registers, possible_flags , executes ):
             return ( possible_registers, possible_flags )
         pv &= 0xFFFFFFFFFFFFFFFF
         byte_mask = ( 1 << bs ) - 1
-        shift = ( bs * ( ( vdb.register.register_size( parent ) // bs ) - 1 ) )
-        res = ( pv & ~ ( byte_mask << shift ) ) | ( val << shift )
+        # A byte/half write to ANY gpr sub-register (legacy %al..%spl or
+        # r8b..r15b) touches only that sub-register; the rest of the 64-bit
+        # value is preserved. (The SDM "write to a 32-bit sub-register zeroes
+        # the upper 32" rule does NOT apply to 8/16-bit writes — verified on
+        # the CPU: %bl and %r14b both keep their upper bytes.)
+        clear_bits = bs
+        res = ( pv & ~ ( ( 1 << clear_bits ) - 1 ) ) | val
         possible_registers.set( parent, res, origin = "flow_set" )
     else:
         possible_registers.set( dreg, val, origin = "flow_set" )
@@ -1204,10 +1213,13 @@ def vt_flow_cmp( ins, frame, possible_registers, possible_flags , executes ):
 #    print("v1 = '%s'" % (v1,) )
     possible_flags.unset( [ "CF","OF","SF","ZF","AF","PF"] )
     if( v0 is not None and v1 is not None ):
-        t = v1-v0
+        # cmp = sub without store, at the operand width (sub-registers only
+        # set flags per their width, and a 32-bit op zeros the upper bits)
+        bs = _shift_width( ins, 1 )
+        t = ( v1 - v0 ) & ( (1 << bs) - 1 )
 #        possible_flags.set( "ZF", int( v0 == v1 ) )
-        possible_flags.set( "CF", int( v0 > v1 ) ) # XXX revisit for accurate signed/unsigned 32/64 bit stuff (and the other flags)
         set_flags_result( possible_flags, t,a1,v1 )
+        _addsub_flags( possible_flags, v1, v0, bs, is_sub = True )
     ins.add_explanation("Compares the values of the two operands")
     return ( possible_registers, possible_flags )
 
@@ -1303,6 +1315,392 @@ def vt_flow_xchg( ins, frame, possible_registers, possible_flags , executes ):
     return ( possible_registers, possible_flags )
 
 
+
+def _parent_reg( dreg ):
+    # the tracked 64-bit parent of a sub-register (rax for al), if any
+    for r in vdb.asm.reg_alts( dreg ):
+        if( r != dreg and vdb.register.register_size( r ) == 64 ):
+            return r
+    # r8-r11 byte/half forms have no alias tuple: strip the size suffix
+    for cand in ( dreg[:-1], dreg[:1] + dreg[2:] ):
+        if( vdb.register.register_size( cand ) == 64 ):
+            return cand
+    return None
+
+def vt_flow_adc( ins, frame, possible_registers, possible_flags , executes ):
+    # add with carry: reads the CF set by the previous add/sub
+    a,_,_ =  ins.arguments[0].value( possible_registers )
+    tgtv,_,_ =  ins.arguments[1].value( possible_registers )
+    oldcf = possible_flags.get("CF")
+    possible_flags.unset( [ "CF","OF","SF","ZF","AF","PF"] )
+    bs = _shift_width( ins )
+    if( oldcf is None or a is None or tgtv is None ):
+        possible_registers.set( ins.arguments[1].register, None )
+        ins.arguments[0].argspec = ""
+    else:
+        c = int(oldcf)
+        nv = ( tgtv + a + c ) & ( (1 << bs) - 1 )
+        possible_registers.set( ins.arguments[1].register, nv, origin="flow_adc" )
+        _addsub_flags( possible_flags, tgtv, a + c, bs )
+        set_flags_result( possible_flags, nv, ins.arguments[1], tgtv )
+    return ( possible_registers, possible_flags )
+
+def vt_flow_sbb( ins, frame, possible_registers, possible_flags , executes ):
+    # subtract with borrow: CF is the inverted borrow, so it is subtracted
+    s,_,_ =  ins.arguments[0].value( possible_registers )
+    tgtv,_,_ =  ins.arguments[1].value( possible_registers )
+    oldcf = possible_flags.get("CF")
+    possible_flags.unset( [ "CF","OF","SF","ZF","AF","PF"] )
+    bs = _shift_width( ins )
+    if( oldcf is None or s is None or tgtv is None ):
+        possible_registers.set( ins.arguments[1].register, None )
+        ins.arguments[0].argspec = ""
+    else:
+        c = int(oldcf)
+        nv = ( tgtv - s - c ) & ( (1 << bs) - 1 )
+        possible_registers.set( ins.arguments[1].register, nv, origin="flow_sbb" )
+        _addsub_flags( possible_flags, tgtv, s + c, bs, is_sub = True )
+        set_flags_result( possible_flags, nv, ins.arguments[1], tgtv )
+    return ( possible_registers, possible_flags )
+
+def _incdec( ins, possible_registers, possible_flags, op ):
+    # op = +1 for inc, -1 for dec; 1-operand form
+    d = ins.arguments[0]
+    if( d.dereference ):
+        ins.unhandled = True
+        ins.add_explanation(f"{'Inc' if op>0 else 'Dec'}rement with memory operand not handled")
+        return ( possible_registers, possible_flags )
+    tgtv,_,_ = d.value( possible_registers )
+    dreg = d.register
+    bs = vdb.register.register_size( dreg ) or 64
+    # inc/dec never change CF; it stays whatever it was
+    oldcf = possible_flags.get("CF")
+    possible_flags.unset( [ "OF","SF","ZF","AF","PF"] )
+    if( tgtv is None ):
+        possible_registers.set( dreg, None, origin="flow_incdec" )
+    else:
+        old = tgtv & ( (1 << bs) - 1 )
+        nv = ( old + op ) & ( (1 << bs) - 1 )
+        possible_registers.set( dreg, nv, origin="flow_incdec" )
+        sbit = 1 << (bs-1)
+        # OF = 1 when the sign flips: 0x7fff->0x8000 (inc) or 0x8000->0x7fff (dec)
+        possible_flags.set( "OF", int( ((old ^ nv) & sbit) != 0 and (nv & sbit) == (op > 0) ) )
+        set_flags_result( possible_flags, nv, d, old )
+    if( oldcf is not None ):
+        possible_flags.set( "CF", int(oldcf) )
+    return ( possible_registers, possible_flags )
+
+def vt_flow_inc( ins, frame, possible_registers, possible_flags , executes ):
+    return _incdec( ins, possible_registers, possible_flags, +1 )
+
+def vt_flow_dec( ins, frame, possible_registers, possible_flags , executes ):
+    return _incdec( ins, possible_registers, possible_flags, -1 )
+
+def vt_flow_not( ins, frame, possible_registers, possible_flags , executes ):
+    # bitwise not; does not affect any flags
+    d = ins.arguments[0]
+    if( d.dereference ):
+        ins.unhandled = True
+        ins.add_explanation("Not with memory operand not handled")
+        return ( possible_registers, possible_flags )
+    tgtv,_,_ = d.value( possible_registers )
+    parent = _parent_reg( d.register )
+    if( tgtv is None ):
+        possible_registers.set( parent if parent is not None else d.register, None, origin="flow_not" )
+    else:
+        res = ( ~tgtv ) & ( (1 << (d.bitsize or 64)) - 1 )
+        possible_registers.set( parent if parent is not None else d.register, res, origin="flow_not" )
+    return ( possible_registers, possible_flags )
+
+def vt_flow_bswap( ins, frame, possible_registers, possible_flags , executes ):
+    # byte swap, 32/64-bit registers only; does not affect flags
+    d = ins.arguments[0]
+    if( d.dereference or d.bitsize not in (32, 64) ):
+        ins.unhandled = True
+        return ( possible_registers, possible_flags )
+    tgtv,_,_ = d.value( possible_registers )
+    parent = _parent_reg( d.register )
+    if( tgtv is None ):
+        possible_registers.set( parent if parent is not None else d.register, None, origin="flow_bswap" )
+    else:
+        bs = d.bitsize
+        b = [ (tgtv >> (8*i)) & 0xff for i in range(bs // 8) ]
+        res = 0
+        for i in range(bs // 8):
+            res |= b[bs // 8 - 1 - i] << (8*i)
+        possible_registers.set( parent if parent is not None else d.register, res, origin="flow_bswap" )
+    return ( possible_registers, possible_flags )
+
+def _bitscan( ins, possible_registers, possible_flags, find_low ):
+    # bsr = highest set bit, tzcnt/bsf = lowest set bit
+    src = ins.arguments[0]
+    d = ins.arguments[1]
+    if( d.dereference or (d.bitsize or 64) < 32 ):
+        ins.unhandled = True
+        return ( possible_registers, possible_flags )
+    v,_,_ = src.value( possible_registers )
+    possible_flags.unset( [ "OF","SF","ZF","AF","PF"] )
+    if( v is None ):
+        possible_registers.set( d.register, None, origin="flow_bitscan" )
+    else:
+        bits = (d.bitsize or 64)
+        v &= ( (1 << bits) - 1 )
+        if( v == 0 ):
+            # result undefined by the ISA; CF=ZF=1
+            possible_registers.set( d.register, None, origin="flow_bitscan" )
+            possible_flags.set( "CF", 1 )
+            possible_flags.set( "ZF", 1 )
+        else:
+            if( find_low ):
+                pos = (v & -v).bit_length() - 1
+            else:
+                pos = v.bit_length() - 1
+            possible_registers.set( d.register, pos, origin="flow_bitscan" )
+            possible_flags.set( "CF", 0 )
+            possible_flags.set( "ZF", 0 )
+    return ( possible_registers, possible_flags )
+
+def vt_flow_bsr( ins, frame, possible_registers, possible_flags , executes ):
+    return _bitscan( ins, possible_registers, possible_flags, False )
+
+def vt_flow_tzcnt( ins, frame, possible_registers, possible_flags , executes ):
+    return _bitscan( ins, possible_registers, possible_flags, True )
+
+def vt_flow_bsf( ins, frame, possible_registers, possible_flags , executes ):
+    # legacy alias of tzcnt
+    return _bitscan( ins, possible_registers, possible_flags, True )
+
+def vt_flow_lzcnt( ins, frame, possible_registers, possible_flags , executes ):
+    # leading zeros = width - bsr
+    src = ins.arguments[0]
+    d = ins.arguments[1]
+    if( d.dereference or (d.bitsize or 64) < 32 ):
+        ins.unhandled = True
+        return ( possible_registers, possible_flags )
+    v,_,_ = src.value( possible_registers )
+    possible_flags.unset( [ "OF","SF","ZF","AF","PF"] )
+    if( v is None ):
+        possible_registers.set( d.register, None, origin="flow_lzcnt" )
+    else:
+        bits = (d.bitsize or 64)
+        v &= ( (1 << bits) - 1 )
+        if( v == 0 ):
+            possible_registers.set( d.register, bits, origin="flow_lzcnt" )
+            possible_flags.set( "CF", 1 )
+            possible_flags.set( "ZF", 1 )
+        else:
+            possible_registers.set( d.register, bits - v.bit_length(), origin="flow_lzcnt" )
+            possible_flags.set( "CF", 0 )
+            possible_flags.set( "ZF", 0 )
+    return ( possible_registers, possible_flags )
+
+def vt_flow_bt( ins, frame, possible_registers, possible_flags , executes ):
+    # bit test: CF = the bit at the index, ZF/SF reflect it; nothing is modified
+    # AT&T: bt <index>,<base> — index is the FIRST operand (imm or reg), the
+    # register to test is the SECOND
+    idxv,_,_ = ins.arguments[0].value( possible_registers )
+    bv,_,_ = ins.arguments[1].value( possible_registers )
+    possible_flags.unset( [ "OF","SF","ZF","AF","PF"] )
+    if( bv is None or idxv is None ):
+        return ( possible_registers, possible_flags )
+    bit = ( bv >> ( idxv & 0x3f ) ) & 1
+    possible_flags.set( "CF", int(bit) )
+    possible_flags.set( "ZF", int(bit == 0) )
+    possible_flags.set( "SF", int(bit == 1) )
+    return ( possible_registers, possible_flags )
+
+def _bitmod( ins, possible_registers, possible_flags, modify ):
+    # bts (set), btr (reset), btc (toggle): CF = the OLD bit, ZF/SF follow
+    # AT&T: bt? <index>,<base> — index is the FIRST operand, base the SECOND
+    idxv,_,_ = ins.arguments[0].value( possible_registers )
+    base = ins.arguments[1]
+    bv,_,_ = base.value( possible_registers )
+    possible_flags.unset( [ "OF","SF","ZF","AF","PF"] )
+    if( bv is None or idxv is None ):
+        return ( possible_registers, possible_flags )
+    i = idxv & 0x3f
+    old = ( bv >> i ) & 1
+    possible_flags.set( "CF", int(old) )
+    possible_flags.set( "ZF", int(old == 0) )
+    possible_flags.set( "SF", int(old == 1) )
+    if( modify == 0 ):
+        nv = bv | ( 1 << i )
+    elif( modify == 1 ):
+        nv = bv & ~( 1 << i )
+    else:
+        nv = bv ^ ( 1 << i )
+    possible_registers.set( base.register, nv, origin=f"flow_bit{modify}" )
+    return ( possible_registers, possible_flags )
+
+def vt_flow_bts( ins, frame, possible_registers, possible_flags , executes ):
+    return _bitmod( ins, possible_registers, possible_flags, 0 )
+
+def vt_flow_btr( ins, frame, possible_registers, possible_flags , executes ):
+    return _bitmod( ins, possible_registers, possible_flags, 1 )
+
+def vt_flow_btc( ins, frame, possible_registers, possible_flags , executes ):
+    return _bitmod( ins, possible_registers, possible_flags, 2 )
+
+def vt_flow_imul( ins, frame, possible_registers, possible_flags , executes ):
+    # dest = src * other (low operand-width bits);
+    # CF=OF=1 when the result does not fit the destination
+    args = ins.arguments
+    possible_flags.unset( [ "OF","SF","ZF","AF","PF","CF"] )
+    if( len(args) == 1 ):
+        # (rdx:rax) = rax * rax (rare 1-operand form)
+        accv,_,_ = args[0].value( possible_registers )
+        if( accv is None ):
+            possible_registers.set( "rax", None, origin="flow_imul" )
+            possible_registers.set( "rdx", None, origin="flow_imul" )
+        else:
+            prod = ( accv & 0xffffffffffffffff ) * ( accv & 0xffffffffffffffff )
+            possible_registers.set( "rax", prod & 0xffffffffffffffff, origin="flow_imul" )
+            possible_registers.set( "rdx", ( prod >> 64 ) & 0xffffffffffffffff, origin="flow_imul" )
+            possible_flags.set( "CF", int( (prod >> 64) != 0 ) )
+        return ( possible_registers, possible_flags )
+    if( len(args) == 3 ):
+        # AT&T: imul $imm, %src, %dest
+        imm = args[0].immediate
+        srcv,_,_ = args[1].value( possible_registers )
+        d = args[2]
+    else:
+        # AT&T: imul %src, %dest
+        imm = None
+        srcv,_,_ = args[0].value( possible_registers )
+        d = args[1]
+    tgtv,_,_ = d.value( possible_registers )
+    bs = d.bitsize or 64
+    if( imm is None or srcv is None or tgtv is None ):
+        possible_registers.set( d.register, None, origin="flow_imul" )
+        ins.arguments[0].argspec = ""
+    else:
+        smask = (1 << bs) - 1
+        s = srcv & smask
+        t = tgtv & smask
+        if( s & (1 << (bs-1)) ): s -= (1 << bs)
+        if( t & (1 << (bs-1)) ): t -= (1 << bs)
+        prod = s * t
+        nv = prod & smask
+        possible_registers.set( d.register, nv, origin="flow_imul" )
+        set_flags_result( possible_flags, nv, d, tgtv )
+        # overflow when the high bits are not the sign extension of nv
+        possible_flags.set( "CF", int( (prod >> bs) != (-1 if nv & (1 << (bs-1)) else 0) ) )
+    return ( possible_registers, possible_flags )
+
+def vt_flow_mul( ins, frame, possible_registers, possible_flags , executes ):
+    # unsigned multiply: (rdx:rax) = rax * src
+    src,_,_ = ins.arguments[0].value( possible_registers )
+    accv,_,_ = possible_registers.get( "rax" )
+    possible_flags.unset( [ "OF","SF","ZF","AF","PF","CF"] )
+    if( src is None or accv is None ):
+        possible_registers.set( "rax", None, origin="flow_mul" )
+        possible_registers.set( "rdx", None, origin="flow_mul" )
+    else:
+        prod = ( src & 0xffffffffffffffff ) * ( accv & 0xffffffffffffffff )
+        possible_registers.set( "rax", prod & 0xffffffffffffffff, origin="flow_mul" )
+        possible_registers.set( "rdx", ( prod >> 64 ) & 0xffffffffffffffff, origin="flow_mul" )
+        # no SF/ZF/AF/PF for mul; CF=OF=1 when the high 64 bits are non-zero
+        possible_flags.set( "CF", int( (prod >> 64) != 0 ) )
+        possible_flags.set( "OF", int( (prod >> 64) != 0 ) )
+    return ( possible_registers, possible_flags )
+
+def _div_common( ins, possible_registers, possible_flags, signed ):
+    # div/idiv: src divides (rdx:rax); rax = quotient, rdx = remainder
+    origin = "flow_idiv" if signed else "flow_div"
+    src,_,_ = ins.arguments[0].value( possible_registers )
+    accv,_,_ = possible_registers.get( "rax" )
+    hiov,_,_ = possible_registers.get( "rdx" )
+    possible_flags.unset( [ "OF","SF","ZF","AF","PF","CF"] )
+    if( src is None or accv is None or hiov is None ):
+        possible_registers.set( "rax", None, origin=origin )
+        possible_registers.set( "rdx", None, origin=origin )
+        return ( possible_registers, possible_flags )
+    lo = accv & 0xffffffffffffffff
+    hi = hiov & 0xffffffffffffffff
+    if( signed ):
+        if( lo & 0x8000000000000000 ): lo -= (1 << 64)
+        if( hi & 0x8000000000000000 ): hi -= (1 << 64)
+        if( src & 0x8000000000000000 ): src -= (1 << 64)
+    if( src == 0 ):
+        possible_registers.set( "rax", None, origin=origin )
+        possible_registers.set( "rdx", None, origin=origin )
+        return ( possible_registers, possible_flags )
+    if( signed ):
+        overflow = ( lo == (-1 << 63) and src == -1 ) or ( hi != ( -1 if lo < 0 else 0 ) )
+        q = abs(lo) // abs(src)
+        q = q if ( (lo < 0) == (src < 0) ) else -q
+        r = lo - q * src
+    else:
+        overflow = hi != 0
+        q = lo // src
+        r = lo % src
+    possible_registers.set( "rax", q & 0xffffffffffffffff, origin=origin )
+    possible_registers.set( "rdx", r & 0xffffffffffffffff, origin=origin )
+    if( overflow ):
+        possible_flags.set( "OF", 1 )
+        # SF/ZF/AF/PF/CF are undefined after a division (and always so after
+        # an overflow exception) — leave them unknown
+    return ( possible_registers, possible_flags )
+
+def vt_flow_div( ins, frame, possible_registers, possible_flags , executes ):
+    return _div_common( ins, possible_registers, possible_flags, False )
+
+def vt_flow_idiv( ins, frame, possible_registers, possible_flags , executes ):
+    return _div_common( ins, possible_registers, possible_flags, True )
+
+def vt_flow_cltd( ins, frame, possible_registers, possible_flags , executes ):
+    # sign-extend EAX (low 32 of rax) into rdx (also the cdq alias); no flags
+    accv,_,_ = possible_registers.get( "rax" )
+    if( accv is None ):
+        possible_registers.set( "rdx", None, origin="flow_cltd" )
+    else:
+        possible_registers.set( "rdx", 0xffffffff if ( accv & 0x80000000 ) else 0, origin="flow_cltd" )
+    return ( possible_registers, possible_flags )
+
+def vt_flow_cltq( ins, frame, possible_registers, possible_flags , executes ):
+    # sign-extend EAX into RAX; no flags
+    accv,_,_ = possible_registers.get( "eax" )
+    if( accv is None ):
+        possible_registers.set( "rax", None, origin="flow_cltq" )
+    else:
+        possible_registers.set( "rax", 0xffffffff00000000 | ( accv & 0xffffffff ) if ( accv & 0x80000000 ) else ( accv & 0xffffffff ), origin="flow_cltq" )
+    return ( possible_registers, possible_flags )
+
+# cdq is an alias of cltd, cqo an alias of cqto/cltq (gdb spells the 64-bit
+# form either way depending on binutils version)
+def vt_flow_cdq( ins, frame, possible_registers, possible_flags , executes ):
+    return vt_flow_cltd( ins, frame, possible_registers, possible_flags, executes )
+
+def vt_flow_cqo( ins, frame, possible_registers, possible_flags , executes ):
+    return vt_flow_cltq( ins, frame, possible_registers, possible_flags, executes )
+
+def vt_flow_cqto( ins, frame, possible_registers, possible_flags , executes ):
+    # sign-extend RAX into RDX; no flags
+    accv,_,_ = possible_registers.get( "rax" )
+    if( accv is None ):
+        possible_registers.set( "rdx", None, origin="flow_cqto" )
+    else:
+        possible_registers.set( "rdx", 0xffffffffffffffff if ( accv & 0x8000000000000000 ) else 0, origin="flow_cqto" )
+    return ( possible_registers, possible_flags )
+
+def vt_flow_xadd( ins, frame, possible_registers, possible_flags , executes ):
+    # atomic add-and-swap: src gets the old dest, dest gets dest+src
+    a0, a1 = ins.arguments[0], ins.arguments[1]
+    if( not a0.dereference and not a1.dereference and a0.register and a1.register ):
+        v0,_,_ = a0.value( possible_registers )
+        v1,_,_ = a1.value( possible_registers )
+        possible_flags.unset( [ "CF","OF","SF","ZF","AF","PF"] )
+        if( v0 is not None and v1 is not None ):
+            bs = _shift_width( ins )
+            nv = ( v1 + v0 ) & ( (1 << bs) - 1 )
+            # AT&T: xadd %src, %dest — src gets the OLD dest, dest gets the sum
+            possible_registers.set( a0.register, v1, origin="flow_xadd" )
+            possible_registers.set( a1.register, nv, origin="flow_xadd" )
+            set_flags_result( possible_flags, nv, a1, v1 )
+            _addsub_flags( possible_flags, v1, v0, bs )
+    else:
+        ins.unhandled = True
+    return ( possible_registers, possible_flags )
 
 def current_flags( frame ):
     return vdb.asm.current_flags(frame,"eflags")

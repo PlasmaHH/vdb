@@ -59,7 +59,7 @@ Instructions in range 0x7ffff7b17f70 - 0x7ffff7b18026 of None
                                                                        ZF is unknown                              
     0x00007ffff7b18026   <+182>:         c3                            retq                          
 Instructions in range 0x7f42041c8426 - 0x7f42041c8644 of __GI_abort
- Mar Address            Hist  Offset    Jumps  Bytes                            Mnemonic     Args                     S Reference                                  
+ Mar Address            Hist  Offset    Jumps  Bytes                            Mnemonic     Args                     S Reference                                                  
      0x00007f42041c8426       <+0 >:           50                               push         %rax                       
      0x00007f42041c8427       <+1 >:           58                               pop          %rax                       
      0x00007f42041c8428       <+2 >:           64 48 8b 14 25 10 00 00 00       mov          %fs:0x10,%rdx              %=0x10
@@ -99,9 +99,9 @@ Instructions in range 0x7f42041c8426 - 0x7f42041c8644 of __GI_abort
                                          │                                      Flags unkown, cannot determine execution, acting as if it executes                                        
      0x00007f42041c84a7       <+129>:    │     c7 05 6f e8 19 00 01 00 00 00    movl         $0x1,0x19e86f(%rip)        %=0x1,@0x7f4204366d20
      0x00007f42041c84b1       <+139>:    │     b8 10 00 00 00                   mov          $0x10,%eax                 %=0x10
-     0x00007f42041c84b6       <+144>:    │╭─►  48 ff c8                         dec          %rax                     ! %=0x10
+     0x00007f42041c84b6       <+144>:    │╭─►  48 ff c8                         dec          %rax                       %=0xf,ALT:,%=0xe
      0x00007f42041c84b9       <+147>:    ││    48 89 e6                         mov          %rsp,%rsi                  
-     0x00007f42041c84bc       <+150>:    ││    48 83 f8 ff                      cmp          $0xffffffffffffffff,%rax   %=0xffffffffffffffff,%=0x10
+     0x00007f42041c84bc       <+150>:    ││    48 83 f8 ff                      cmp          $0xffffffffffffffff,%rax   %=0xffffffffffffffff,%=0xf,ALT:,%=0xffffffffffffffff,%=0xe
      0x00007f42041c84c0       <+154>:    ││╭◄  74 0a                            je           0x7f42041c84cc           X __GI_abort+166@%=0x7f42041c84cc
                                          │││                                    Jump NOT taken, ZF[0] == 1                                        
                                          │││                                    Jump NOT taken, ZF[0] == 1                                        
@@ -140,7 +140,7 @@ Instructions in range 0x7f42041c8426 - 0x7f42041c8644 of __GI_abort
                                         ││││                                    Flags unkown, cannot determine execution, acting as if it executes                                        
      0x00007f42041c851b 3b    <+245>:   ││││╭◄ eb 22                            jmp          0x7f42041c853f             __GI_abort+281@%=0x7f42041c853f
      0x00007f42041c851d 4ad   <+247>:   ││╰││► ff 0d ed e7 19 00                decl         0x19e7ed(%rip)           ! @0x7f4204366d10
- Mar Address            Hist  Offset    Jumps  Bytes                            Mnemonic     Args                     S Reference                                  
+ Mar Address            Hist  Offset    Jumps  Bytes                            Mnemonic     Args                     S Reference                                                  
      0x00007f42041c8523 3a    <+253>:   ││╭││◄ 74 1a                            je           0x7f42041c853f           X __GI_abort+281@%=0x7f42041c853f
                                         │││││                                   Unhandled conditional jump: Flag value(s) ZF,1 unknown                                        
                                         │││││                                   Flags unkown, cannot determine execution, acting as if it executes                                        
@@ -194,7 +194,7 @@ Instructions in range 0x7f42041c8426 - 0x7f42041c8644 of __GI_abort
      0x00007f42041c85ce       <+424>:      │   f3 ab                            rep stos     %eax,%es:(%rdi)          ! 
      0x00007f42041c85d0       <+426>:      │   b8 10 00 00 00                   mov          $0x10,%eax                 %=0x10
      0x00007f42041c85d5       <+431>:      │╭► 48 89 14 c6                      mov          %rdx,(%rsi,%rax,8)         %=0xffffffffffffffff
-     0x00007f42041c85d9       <+435>:      ││  48 ff c8                         dec          %rax                     ! %=0x10
+     0x00007f42041c85d9       <+435>:      ││  48 ff c8                         dec          %rax                       %=0xf,ALT:,%=0xe
      0x00007f42041c85dc       <+438>:      │╰◄ 75 f7                            jne          0x7f42041c85d5           X __GI_abort+431@%=0x7f42041c85d5
                                            │                                    Jump taken, ZF[0] == 0                                        
                                            │                                    Jump taken, ZF[0] == 0                                        
@@ -217,7 +217,7 @@ Instructions in range 0x7f42041c8426 - 0x7f42041c8644 of __GI_abort
                                             │                                   Flags unkown, cannot determine execution, acting as if it executes                                        
                                             │                                   Unhandled conditional jump: Flag value(s) ZF,0 unknown                                        
                                             │                                   Flags unkown, cannot determine execution, acting as if it executes                                        
- Mar Address            Hist  Offset    Jumps  Bytes                            Mnemonic     Args                     S Reference                                  
+ Mar Address            Hist  Offset    Jumps  Bytes                            Mnemonic     Args                     S Reference                                                  
      0x00007f42041c861b       <+501>:       │  c7 05 fb e6 19 00 05 00 00 00    movl         $0x5,0x19e6fb(%rip)        %=0x5,@0x7f4204366d20
      0x00007f42041c8625       <+511>:       │  f4                               hlt                                     
      0x00007f42041c8626       <+512>:       ╰► 83 3d f3 e6 19 00 05             cmpl         $0x5,0x19e6f3(%rip)        %=0x5,@0x7f4204366d20
@@ -313,10 +313,9 @@ Instructions in range 0x7fb32fecb162 - 0x7fb32fecb1ad of None
     0x00007fb32fecb177   <+39>:   │╭┬►   movslq    %edi,%rdx             
     0x00007fb32fecb17a   <+42>:   │││    movslq    %esi,%rsi             
     0x00007fb32fecb18d   <+61>:   │││╭◄  ja        0x7fb32fecb1ad      X raise+93@%=0x7fb32fecb1ad
-                                  ││││   Unhandled conditional jump: Flag value(s) ZF,0 unknown                                
+                                  ││││   Unhandled conditional jump: Flag value(s) CF,0 unknown                                
                                   ││││   Flags unkown, cannot determine execution, acting as if it executes                                
-                                  ││││   Unhandled conditional jump: Flag value(s) ZF,0 unknown                                
-                                  ││││   Flags unkown, cannot determine execution, acting as if it executes                                
+                                  ││││   Jump taken, CF[0] == 0                                
     0x00007fb32fecb18f   <+63>:   ││││   repz retq                       
     0x00007fb32fecb191   <+65>:   ││││   nopl      0x0(%rax)           ? 
     0x00007fb32fecb198   <+72>:   ╰│││►  test      %ecx,%ecx             
@@ -396,7 +395,7 @@ Instructions in range 0x7fffffffc8dc - 0x7fffffffc917 of None
     0x00007fffffffc8e1   <+>:      72 80             jb     0x7fffffffc863     X %=0x7fffffffc863
                                                      Unhandled conditional jump: Flag value(s) CF,1 unknown                            
                                                      Flags unkown, cannot determine execution, acting as if it executes                            
-    0x00007fffffffc8e3   <+>:      f7 ff             idiv   %edi               ! 
+    0x00007fffffffc8e3   <+>:      f7 ff             idiv   %edi                 
     0x00007fffffffc8e5   <+>:   ╭◄ 7f 00             jg     0x7fffffffc8e7     X %=0x7fffffffc8e7
                                 │                    Unhandled conditional jump: Flag value(s) ZF,0 unknown                            
                                 │                    Flags unkown, cannot determine execution, acting as if it executes                            
@@ -424,7 +423,7 @@ Instructions in range 0x7fffffffc8dc - 0x7fffffffc917 of None
                                 │                    Flags unkown, cannot determine execution, acting as if it executes                            
     0x00007fffffffc907   <+>:   ╰► 00 fa             add    %bh,%dl              
     0x00007fffffffc909   <+>:      04 fd             add    $0xfd,%al            
-    0x00007fffffffc90b   <+>:      f7 ff             idiv   %edi               ! 
+    0x00007fffffffc90b   <+>:      f7 ff             idiv   %edi                 
     0x00007fffffffc90d   <+>:   ╭◄ 7f 00             jg     0x7fffffffc90f     X %=0x7fffffffc90f
                                 │                    Unhandled conditional jump: Flag value(s) ZF,0 unknown                            
                                 │                    Flags unkown, cannot determine execution, acting as if it executes                            
