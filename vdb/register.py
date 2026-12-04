@@ -257,7 +257,8 @@ register_sizes = {
                 "r20b", "r21b", "r22b", "r23b",
                 "r24b", "r25b", "r26b", "r27b",
                 "r28b", "r29b", "r30b", "r31b",
-                ]
+                ],
+        128 : [ "xmm%d" % i for i in range(16) ],
         }
 
 # same format as flag_info basically

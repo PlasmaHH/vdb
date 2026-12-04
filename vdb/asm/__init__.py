@@ -645,10 +645,11 @@ class asm_arg_base( ):
             return val
         if( isinstance(val,memoryview) ):
             val = int.from_bytes(val.tobytes(),"little") # any more efficient way?
-        while( val < 0 ):
-            val += 2** vdb.arch.pointer_size
-        if( val.bit_length() > vdb.arch.pointer_size ):
-            val &= ( 2 ** vdb.arch.pointer_size - 1 )
+        # Normalize to the register's size, not the pointer size: xmm/ymm
+        # registers are wider than the pointer and carry the upper bits
+        # legitimately (a "negative" 64-bit value is just a large 128-bit one)
+        bs = self.bitsize or vdb.arch.pointer_size
+        val = val % ( 2 ** bs )
         return val
 
     def _fixup_values( self, dval, val ):

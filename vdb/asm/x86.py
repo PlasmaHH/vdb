@@ -993,6 +993,328 @@ def vt_flow_pxor( ins, frame, possible_registers, possible_flags , executes ):
     return ( possible_registers, possible_flags )
 
 
+XMM128 = 0xffffffffffffffffffffffffffffffffffffffffffffffff
+
+def _xmm64( v ):
+    # low 64-bit lane of a 128-bit xmm value
+    return v & 0xffffffffffffffff
+
+def _s64( v ):
+    v &= 0xffffffffffffffff
+    return v - 0x10000000000000000 if( v & 0x8000000000000000 ) else v
+
+def _s32( v ):
+    v &= 0xffffffff
+    return v - 0x100000000 if( v & 0x80000000 ) else v
+
+def _s16( v ):
+    v &= 0xffff
+    return v - 0x10000 if( v & 0x8000 ) else v
+
+def vt_flow_movq( ins, frame, possible_registers, possible_flags , executes ):
+    # gpr -> xmm (low qword, zero upper) and xmm -> gpr (low qword)
+    args = ins.arguments
+    dreg = args[1].register if( not args[1].dereference ) else None
+    if( dreg and dreg.startswith("xmm") ):
+        v0,_,_ = args[0].value( possible_registers )
+        possible_registers.set( dreg, v0 & 0xffffffffffffffff if( v0 is not None ) else None, origin = "flow_movq" )
+        ins.add_explanation(f"Move {args[0]} into the low 64 bits of {dreg}, zeroing the upper 64 bits")
+    else:
+        v1,_,_ = args[1].value( possible_registers )
+        greg = args[0].register
+        possible_registers.set( greg, _xmm64( v1 ) if( v1 is not None ) else None, origin = "flow_movq" )
+        ins.add_explanation(f"Move the low 64 bits of {args[1]} into {greg}")
+
+    return ( possible_registers, possible_flags )
+
+def vt_flow_pinsr( ins, frame, possible_registers, possible_flags , executes ):
+    # pinsrq imm8, gpr, xmm: insert the gpr value into the lane named by imm8
+    # (low for 0, high for 1); the other lane is kept
+    args = ins.arguments
+    lane = args[0].immediate
+    v0,_,_ = args[1].value( possible_registers ) # gpr source
+    v1,_,_ = args[2].value( possible_registers ) # xmm dest
+    dreg = args[2].register
+    if( v0 is not None and v1 is not None and 0 <= lane <= 1 ):
+        val = v1 & XMM128
+        g = v0 & 0xffffffffffffffff
+        if( lane ):
+            val |= g << 64
+        else:
+            val |= g
+        possible_registers.set( dreg, val & XMM128, origin = "flow_pinsr" )
+        ins.add_explanation(f"Insert {args[1]} into {dreg} lane {lane}")
+    else:
+        possible_registers.set( dreg, None, origin = "flow_pinsr" )
+
+    return ( possible_registers, possible_flags )
+
+def _xmm_unpck( ins, frame, possible_registers, possible_flags, width, high ):
+    # punpck[lh]{q,wd,dq,qd}: interleave the width-bit lanes of the low (or
+    # high) 64-bit halves of dst (even result lanes) and src (odd lanes).
+    # width = 64 (qdq/qdq) or 32 (dd/dq) or 16 (wd).
+    args = ins.arguments
+    v0,_,_ = args[0].value( possible_registers ) # src
+    v1,_,_ = args[1].value( possible_registers ) # dst
+    dreg = args[1].register
+    n = 64 // width # lanes per half
+    if( v0 is not None and v1 is not None ):
+        v0 &= XMM128
+        v1 &= XMM128
+        off = 64 if( high ) else 0
+        t = 0
+        for i in range( 2 * n ):
+            lane = ( v0 if( i % 2 == 1 ) else v1 ) >> ( off + width * ( i // 2 ) )
+            t |= ( lane & ( ( 1 << width ) - 1 ) ) << ( width * i )
+        possible_registers.set( dreg, t & XMM128, origin = "flow_punpck" )
+        ins.add_explanation(f"Interleave the {'high' if high else 'low'} 64-bit halves of {args[0]} and {args[1]} into {dreg}")
+    else:
+        possible_registers.set( dreg, None, origin = "flow_punpck" )
+
+    return ( possible_registers, possible_flags )
+
+def vt_flow_punpcklq( ins, frame, possible_registers, possible_flags , executes ):
+    # punpckl{q,w,d}: interleave the low 64-bit halves of src and dst
+    # mnemonic is punpckl{q,qd,d,wd} — the width letter is not the last char
+    w = "16" if( "w" in ins.mnemonic ) else ( "64" if( "q" in ins.mnemonic ) else "32" )
+    return _xmm_unpck( ins, frame, possible_registers, possible_flags, int(w), False )
+
+def vt_flow_punpckh( ins, frame, possible_registers, possible_flags , executes ):
+    # punpckh{q,w,d}: interleave the high 64-bit halves of src and dst
+    w = "16" if( "w" in ins.mnemonic ) else ( "64" if( "q" in ins.mnemonic ) else "32" )
+    return _xmm_unpck( ins, frame, possible_registers, possible_flags, int(w), True )
+
+def vt_flow_punpcklw( ins, frame, possible_registers, possible_flags , executes ):
+    # punpcklwd: interleave the low 16-bit halves of src and dst
+    return _xmm_unpck( ins, frame, possible_registers, possible_flags, 16, False )
+
+def vt_flow_punpckhw( ins, frame, possible_registers, possible_flags , executes ):
+    # punpckhwd: interleave the high 16-bit halves of src and dst
+    return _xmm_unpck( ins, frame, possible_registers, possible_flags, 16, True )
+
+def vt_flow_pack( ins, frame, possible_registers, possible_flags , executes ):
+    # packssdw xmm0, xmm1: signed-saturate all dwords of xmm1, pack into
+    # the low half of xmm0 (high half stays)
+    args = ins.arguments
+    v0,_,_ = args[0].value( possible_registers ) # src
+    v1,_,_ = args[1].value( possible_registers ) # dst
+    dreg = args[1].register
+    if( v0 is not None and v1 is not None ):
+        t = v1 & 0xffffffff0000000000000000 # high 64 bits of dst stay
+        for i in range(4):
+            s = _s32( ( v0 >> ( 32 * i ) ) & 0xffffffff )
+            if( s > 0x7fff ):
+                s = 0x7fff
+            elif( s < -0x8000 ):
+                s = 0x8000
+            t |= ( s & 0xffff ) << ( 16 * i )
+        possible_registers.set( dreg, t & XMM128, origin = "flow_pack" )
+        ins.add_explanation(f"Signed-saturate-pack the dwords of {args[0]} into the low 64 bits of {dreg}")
+    else:
+        possible_registers.set( dreg, None, origin = "flow_pack" )
+
+    return ( possible_registers, possible_flags )
+
+def vt_flow_pshuf( ins, frame, possible_registers, possible_flags , executes ):
+    # pshufd $imm, src, dst: dword shuffle, result[i] = src[nibble i]
+    args = ins.arguments
+    imm = None
+    for a in args:
+        if( a.immediate is not None ):
+            imm = a.immediate
+            break
+    # 3-operand AT&T form: imm, src, dst
+    src = args[1] if( len(args) == 3 and args[2].register is not None ) else args[-1]
+    v1,_,_ = src.value( possible_registers )
+    dreg = args[-1].register
+    if( v1 is not None and imm is not None ):
+        lanes = [ ( v1 >> ( 32 * i ) ) & 0xffffffff for i in range(4) ]
+        t = 0
+        for i in range(4):
+            t |= lanes[ ( imm >> ( 2 * i ) ) & 3 ] << ( 32 * i )
+        possible_registers.set( dreg, t & XMM128, origin = "flow_pshuf" )
+        ins.add_explanation(f"Shuffle the dwords of {src} by {imm:#0x} into {dreg}")
+    else:
+        possible_registers.set( dreg, None, origin = "flow_pshuf" )
+
+    return ( possible_registers, possible_flags )
+
+def vt_flow_shuf( ins, frame, possible_registers, possible_flags , executes ):
+    # shufpd/shufps $imm, src, dst: result lo qword from src, hi qword from dst
+    args = ins.arguments
+    src = args[1] if( len(args) == 3 and args[2].register is not None ) else args[0]
+    v0,_,_ = src.value( possible_registers )
+    v1,_,_ = args[-1].value( possible_registers )
+    dreg = args[-1].register
+    if( v0 is not None and v1 is not None ):
+        t = ( v0 & 0xffffffffffffffff ) | ( ( v1 >> 64 ) & 0xffffffffffffffff ) << 64
+        possible_registers.set( dreg, t & XMM128, origin = "flow_shuf" )
+        ins.add_explanation(f"Combine the low 64 bits of {args[0]} with the high 64 bits of {args[1]} into {dreg}")
+    else:
+        possible_registers.set( dreg, None, origin = "flow_shuf" )
+
+    return ( possible_registers, possible_flags )
+
+def vt_flow_psl( ins, frame, possible_registers, possible_flags , executes ):
+    # pslldq/psrldq: shift by whole bytes; pslld/psrrd: per-dword;
+    # psraw/psrld: per-word (psraw arithmetic, psrld logical)
+    args = ins.arguments
+    v0,_,_ = args[-1].value( possible_registers )
+    dreg = args[-1].register
+    mnem = ins.mnemonic
+    imm = None
+    for a in args:
+        if( a.immediate is not None ):
+            imm = a.immediate
+            break
+    if( v0 is not None and imm is not None ):
+        if( mnem.endswith("q") ):
+            if( "ll" in mnem ):
+                t = ( v0 << imm ) & XMM128
+            else:
+                t = ( v0 >> imm ) & XMM128
+        else:
+            width = 16 if( "w" in mnem ) else 32
+            mask = ( 1 << width ) - 1
+            n = 128 // width
+            t = 0
+            for i in range( n ):
+                lane = ( v0 >> ( width * i ) ) & mask
+                if( mnem in ( "psraw", "psrad" ) ):
+                    r = _s64( lane ) >> imm
+                elif( "ll" in mnem ):
+                    r = ( lane << imm ) & mask
+                else:
+                    r = lane >> imm
+                t |= ( r if( r < 0 ) else r ) << ( width * i )
+            t &= XMM128
+        possible_registers.set( dreg, t, origin = "flow_psh" )
+        ins.add_explanation(f"Shift {args[-1]} by {imm}, storing it in {dreg}")
+    else:
+        possible_registers.set( dreg, None, origin = "flow_psh" )
+
+    return ( possible_registers, possible_flags )
+
+def vt_flow_psr( ins, frame, possible_registers, possible_flags , executes ):
+    # psrldq/psrld/psraw dispatch — same math as the psl family
+    return vt_flow_psl( ins, frame, possible_registers, possible_flags, executes )
+
+def vt_flow_psa( ins, frame, possible_registers, possible_flags , executes ):
+    # psrad dispatch
+    return vt_flow_psl( ins, frame, possible_registers, possible_flags, executes )
+
+def _xmm_binary( ins, frame, possible_registers, possible_flags, fn, origin, what ):
+    # dst = fn( src, dst ) over 128-bit lane values
+    args = ins.arguments
+    v0,_,_ = args[0].value( possible_registers )
+    v1,_,_ = args[1].value( possible_registers )
+    dreg = args[1].register
+    if( v0 is not None and v1 is not None ):
+        t = fn( v0 & XMM128, v1 & XMM128 )
+        possible_registers.set( dreg, t, origin = origin )
+        ins.add_explanation(what)
+    else:
+        possible_registers.set( dreg, None, origin = origin )
+
+    return ( possible_registers, possible_flags )
+
+def vt_flow_padd( ins, frame, possible_registers, possible_flags , executes ):
+    # paddq: per-qword 64-bit add
+    return _xmm_binary( ins, frame, possible_registers, possible_flags,
+        lambda a, b: ( a + b ) & XMM128, "flow_padd",
+        f"Add the 64-bit lanes of {ins.arguments[0]} and {ins.arguments[1]}, storing it in {ins.arguments[1]}" )
+
+def vt_flow_psub( ins, frame, possible_registers, possible_flags , executes ):
+    # psubq: per-qword 64-bit subtract
+    return _xmm_binary( ins, frame, possible_registers, possible_flags,
+        lambda a, b: ( b - a ) & XMM128, "flow_psub",
+        f"Subtract the 64-bit lanes of {ins.arguments[0]} from those of {ins.arguments[1]}, storing it in {ins.arguments[1]}" )
+
+def vt_flow_pcmp( ins, frame, possible_registers, possible_flags , executes ):
+    # pcmpeqd: per-dword equal; pcmpgtq: per-qword signed greater
+    args = ins.arguments
+    v0,_,_ = args[0].value( possible_registers )
+    v1,_,_ = args[1].value( possible_registers )
+    dreg = args[1].register
+    if( v0 is not None and v1 is not None ):
+        a = v0 & XMM128
+        b = v1 & XMM128
+        t = 0
+        if( ins.mnemonic.endswith("eq") ):
+            for i in range(4):
+                if( ( a >> ( 32 * i ) ) & 0xffffffff == ( b >> ( 32 * i ) ) & 0xffffffff ):
+                    t |= 0xffffffff << ( 32 * i )
+        else: # pcmpgtq
+            for i in range(2):
+                if( _s64( b >> ( 64 * i ) ) > _s64( a >> ( 64 * i ) ) ):
+                    t |= 0xffffffffffffffff << ( 64 * i )
+        possible_registers.set( dreg, t & XMM128, origin = "flow_pcmp" )
+        ins.add_explanation(f"Compare {args[0]} with {args[1]}, storing the mask into {dreg}")
+    else:
+        possible_registers.set( dreg, None, origin = "flow_pcmp" )
+
+    return ( possible_registers, possible_flags )
+
+def vt_flow_pmadd( ins, frame, possible_registers, possible_flags , executes ):
+    # pmaddwd: result dword i = a[w 2i]*b[w 2i] + a[w 2i+1]*b[w 2i+1]
+    args = ins.arguments
+    v0,_,_ = args[0].value( possible_registers )
+    v1,_,_ = args[1].value( possible_registers )
+    dreg = args[1].register
+    if( v0 is not None and v1 is not None ):
+        a = v0 & XMM128
+        b = v1 & XMM128
+        t = 0
+        for i in range(4):
+            r = _s16( a >> ( 16 * ( 2 * i ) ) ) * _s16( b >> ( 16 * ( 2 * i ) ) ) + \
+                _s16( a >> ( 16 * ( 2 * i + 1 ) ) ) * _s16( b >> ( 16 * ( 2 * i + 1 ) ) )
+            t |= ( r if( r < 0 ) else r ) << ( 32 * i )
+        possible_registers.set( dreg, t & XMM128, origin = "flow_pmadd" )
+        ins.add_explanation(f"16-bit multiply-add of the word pairs of {args[0]} and {args[1]}, storing it in {dreg}")
+    else:
+        possible_registers.set( dreg, None, origin = "flow_pmadd" )
+
+    return ( possible_registers, possible_flags )
+
+def vt_flow_pmax( ins, frame, possible_registers, possible_flags , executes ):
+    # pmaxsd/pminsd: per-dword signed max/min
+    args = ins.arguments
+    v0,_,_ = args[0].value( possible_registers )
+    v1,_,_ = args[1].value( possible_registers )
+    dreg = args[1].register
+    if( v0 is not None and v1 is not None ):
+        a = v0 & XMM128
+        b = v1 & XMM128
+        mx = ins.mnemonic.startswith("pmax")
+        t = 0
+        for i in range(4):
+            sa = _s32( a >> ( 32 * i ) )
+            sb = _s32( b >> ( 32 * i ) )
+            r = max( sa, sb ) if( mx ) else min( sa, sb )
+            t |= ( r if( r < 0 ) else r ) << ( 32 * i )
+        possible_registers.set( dreg, t & XMM128, origin = "flow_pmax" )
+        ins.add_explanation(f"Per-dword {'max' if mx else 'min'} of {args[0]} and {args[1]}, storing it in {dreg}")
+    else:
+        possible_registers.set( dreg, None, origin = "flow_pmax" )
+
+    return ( possible_registers, possible_flags )
+
+def vt_flow_pmin( ins, frame, possible_registers, possible_flags , executes ):
+    # pminsd dispatch (pmax/pmin share the per-dword signed max/min math)
+    return vt_flow_pmax( ins, frame, possible_registers, possible_flags, executes )
+
+def vt_flow_plogic( ins, frame, possible_registers, possible_flags , executes ):
+    # andpd/andnpd/orpd/xorpd: bitwise ops over the whole 128-bit value
+    mnem = ins.mnemonic
+    op = { "andpd": lambda a, b: a & b,
+           "andnpd": lambda a, b: ( ~a ) & b,
+           "orpd": lambda a, b: a | b,
+           "xorpd": lambda a, b: a ^ b }[ mnem ]
+    return _xmm_binary( ins, frame, possible_registers, possible_flags,
+        lambda a, b: op( a, b ) & XMM128, "flow_plogic",
+        f"Bitwise {mnem} of {ins.arguments[0]} and {ins.arguments[1]}, storing it in {ins.arguments[1]}" )
+
+
 def vt_flow_xor( ins, frame, possible_registers, possible_flags , executes ):
     args = ins.arguments
 
