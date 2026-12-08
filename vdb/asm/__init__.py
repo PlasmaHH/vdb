@@ -580,6 +580,9 @@ class asm_arg_base( ):
         self.prefix = None
         self.offset = None
         self.offset_shift = None
+        self.offset_raw = None
+        self.streg = None
+        self._starg = None
         self.target = target
         self.jmp_target = None
         self.multiplier = None

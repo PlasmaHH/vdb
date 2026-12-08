@@ -221,16 +221,19 @@ possible_registers = [
         "sp","pc", "ctr"
 		]
 
+_gpr64 = [ "rax","rbx","rcx","rdx","rsi","rdi","rbp","rsp","rip",
+          "r0","r1","r2","r3","r4","r5","r6","r7", # other than x86
+          "r8" , "r9" , "r10", "r11",
+          "r12", "r13", "r14", "r15",
+          "r16", "r17", "r18", "r19",
+          "r20", "r21", "r22", "r23",
+          "r24", "r25", "r26", "r27",
+          "r28", "r29", "r30", "r31" ]
 register_sizes = {
-        64 : [ "rax","rbx","rcx","rdx","rsi","rdi","rbp","rsp","rip",
-                "r0","r1","r2","r3","r4","r5","r6","r7", # other than x86
-                "r8" , "r9" , "r10", "r11",
-                "r12", "r13", "r14", "r15",
-                "r16", "r17", "r18", "r19",
-                "r20", "r21", "r22", "r23",
-                "r24", "r25", "r26", "r27",
-                "r28", "r29", "r30", "r31",
-                ],
+        # x87 stack registers are tracked as the low 64 bits (a double's
+        # exact bit pattern; extended-precision beyond doubles is not
+        # simulated).
+        64 : [ "st%d" % i for i in range(8) ] + _gpr64,
         32 : [ "eax","ebx","ecx","edx","esi","edi","ebp","esp","eip",
                 "r0d","r1d","r2d","r3d","r4d","r5d","r6d","r7d", # other than x86
                 "r8d" , "r9d" , "r10d", "r11d",

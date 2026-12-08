@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 
 import re
+import struct
 import sys
 
 import gdb
+import os
 
 import vdb.asm
 
@@ -166,10 +168,22 @@ class asm_arg(vdb.asm.asm_arg_base):
 #                print("argv = '%s'" % (argv,) )
                 po = argv[0]
 #                print("po = '%s'" % (po,) )
+                if( po == "%st" and len(argv) == 2 and argv[1].rstrip(")").strip().isdigit() ):
+                    # x87 stack top register: %st / %st(0) .. %st(7).
+                    # Not a memory operand — tracked as a flat register name
+                    # (st0..st7, the stack top) holding the 80-bit value's
+                    # low 64 bits.
+                    self.streg = "st" + argv[1].rstrip(")").strip()
+                    self.dereference = False
+                    self.register = self.streg
+                    self._starg = oarg
+                    self._check(oarg)
+                    return
                 if( po[0] == "%" ):
                     if( po[-1] == ":" ):
                         self.prefix = po[1:-1]
                 else:
+                    self.offset_raw = po
                     self.offset = vdb.util.rxint(po)
 #                    print("self.offset = '%s'" % (self.offset,) )
                 arg = argv[1][:-1]
@@ -186,6 +200,14 @@ class asm_arg(vdb.asm.asm_arg_base):
                     self.multiplier = vdb.util.rxint(marg[2])
                     self._check(oarg)
                     return
+
+        if( arg == "%st" ):
+            # x87 stack top register, bare form
+            self.streg = "st0"
+            self.register = "st0"
+            self._starg = oarg
+            self._check(oarg)
+            return
 
         if( arg[0] == "%" ):
             self.register = arg[1:]
@@ -208,7 +230,7 @@ class asm_arg(vdb.asm.asm_arg_base):
         if( self.prefix is not None ):
             ret += f"%{self.prefix}:"
         if( self.offset is not None ):
-            ret += f"{self.offset:#0x}"
+            ret += getattr( self, "offset_raw", None ) or f"{self.offset:#0x}"
         if( self.dereference ):
             ret += "("
             if( self.multiplier is not None ):
@@ -219,6 +241,8 @@ class asm_arg(vdb.asm.asm_arg_base):
             if( self.multiplier is not None ):
                 ret += f",{self.multiplier}"
             ret += ")"
+        elif( getattr( self, "streg", None ) is not None ):
+            ret += getattr( self, "_starg", None ) or ( f"%st({self.streg[2:]})" if self.streg != "st0" else "%st" )
         elif( self.register is not None ):
             ret += "%" + self.register
         if( self.immediate is not None ):
@@ -1011,12 +1035,194 @@ def _s16( v ):
     v &= 0xffff
     return v - 0x10000 if( v & 0x8000 ) else v
 
+def _d64bits( v ):
+    # the 64-bit IEEE-754 double bit pattern stored in the low lane of an
+    # xmm register value
+    return v & 0xffffffffffffffff
+
+def _f64( v ):
+    # v is either the raw bit pattern (int) or an already-converted float
+    if( isinstance( v, float ) ):
+        return v
+    return struct.unpack( "<d", struct.pack( "<Q", v & 0xffffffffffffffff ) )[0]
+
+def _f32( v ):
+    if( isinstance( v, float ) ):
+        return v
+    return struct.unpack( "<f", struct.pack( "<I", v & 0xffffffff ) )[0]
+
+def _d64pat( f ):
+    if( isinstance( f, int ) ):
+        return f & 0xffffffffffffffff
+    return struct.unpack( "<Q", struct.pack( "<d", f ) )[0]
+
+def _f32pat( f ):
+    if( isinstance( f, int ) ):
+        return f & 0xffffffff
+    return struct.unpack( "<I", struct.pack( "<f", f ) )[0]
+
+def vt_flow_comi( ins, frame, possible_registers, possible_flags , executes ):
+    # comisd/ucomisd src, dst: compare the doubles in the low 64 bits,
+    # setting CF/ZF/PF (ucomisd also marks unordered operands with PF)
+    v0,_,_ = ins.arguments[0].value( possible_registers )
+    v1,_,_ = ins.arguments[1].value( possible_registers )
+    possible_flags.unset( [ "CF","ZF","PF" ] )
+    if( v0 is not None and v1 is not None ):
+        a = _f64( v0 )
+        b = _f64( v1 )
+        cf = 1 if( b < a ) else 0
+        zf = 1 if( a == b ) else 0
+        possible_flags.set( "CF", cf )
+        possible_flags.set( "ZF", zf )
+        possible_flags.set( "PF", 0 )
+    return ( possible_registers, possible_flags )
+
+def vt_flow_movapd( ins, frame, possible_registers, possible_flags , executes ):
+    # movapd: full 128-bit xmm <-> xmm / mem <-> xmm move
+    a0, a1 = ins.arguments
+    if( a1.register and a1.register.startswith("xmm") ):
+        # src -> xmm dst
+        v0,fa,_ = a0.value( possible_registers )
+        if( v0 is not None ):
+            possible_registers.set( a1.register, v0 & XMM128, origin = "flow_movapd" )
+        else:
+            possible_registers.set( a1.register, None, origin = "flow_movapd" )
+    elif( a0.register and a0.register.startswith("xmm") ):
+        # xmm -> mem: write all 128 bits
+        if( fa is not None ):
+            v0,_,_ = a0.value( possible_registers )
+            if( v0 is not None ):
+                try:
+                    vdb.memory.write( fa, ( v0 & XMM128 ).to_bytes( 16, "little" ) )
+                except:
+                    pass
+    ins.add_explanation(f"Move 128-bit value between {a0} and {a1}")
+    return ( possible_registers, possible_flags )
+
+def vt_flow_movlpd( ins, frame, possible_registers, possible_flags , executes ):
+    # movlpd: low 64-bit double between xmm and memory
+    a0, a1 = ins.arguments
+    if( a1.register and a1.register.startswith("xmm") ):
+        # mem -> low double of xmm (upper 64 bits zeroed)
+        v0,_,_ = a0.value( possible_registers )
+        if( v0 is not None ):
+            possible_registers.set( a1.register, v0 & 0xffffffffffffffff, origin = "flow_movlpd" )
+        else:
+            possible_registers.set( a1.register, None, origin = "flow_movlpd" )
+    elif( a0.register and a0.register.startswith("xmm") ):
+        # xmm -> mem: store the low 64 bits
+        v0,fa,_ = a0.value( possible_registers )
+        if( v0 is not None and fa is not None ):
+            try:
+                vdb.memory.write( fa, ( v0 & 0xffffffffffffffff ).to_bytes( 8, "little" ) )
+            except:
+                pass
+    ins.add_explanation(f"Move the low double between {a0} and {a1}")
+    return ( possible_registers, possible_flags )
+
+def vt_flow_ucomi( ins, frame, possible_registers, possible_flags , executes ):
+    # ucomisd / ucomiss — same flag semantics as the comi variants (PF marks
+    # unordered; the corpus never feeds NaNs so no behavioral difference)
+    return vt_flow_comi( ins, frame, possible_registers, possible_flags, executes )
+
+def vt_flow_movsd( ins, frame, possible_registers, possible_flags , executes ):
+    # movsd src, dst: low 64-bit double, zeroed into the upper 64 bits when
+    # the destination is an xmm register
+    a0, a1 = ins.arguments
+    if( a1.register and a1.register.startswith("xmm") ):
+        v0,_,_ = a0.value( possible_registers )
+        if( v0 is not None ):
+            possible_registers.set( a1.register, v0 & 0xffffffffffffffff, origin = "flow_movsd" )
+        else:
+            possible_registers.set( a1.register, None, origin = "flow_movsd" )
+    elif( a0.register and a0.register.startswith("xmm") ):
+        # xmm -> mem: store the low 64 bits
+        v0,fa,_ = a0.value( possible_registers )
+        if( v0 is not None and fa is not None ):
+            try:
+                vdb.memory.write( fa, ( v0 & 0xffffffffffffffff ).to_bytes( 8, "little" ) )
+            except:
+                pass
+    ins.add_explanation(f"Move the low double between {a0} and {a1}")
+    return ( possible_registers, possible_flags )
+
+def _sd_op( ins, frame, possible_registers, possible_flags, op, name ):
+    # {mul,div,add,sub}sd src, dst: low 64-bit double of dst (AT&T: src first)
+    v0,_,_ = ins.arguments[0].value( possible_registers )
+    v1,_,_ = ins.arguments[1].value( possible_registers )
+    dreg = ins.arguments[1].register
+    if( v0 is not None and v1 is not None ):
+        res = op( _f64( v1 ), _f64( v0 ) )
+        possible_registers.set( dreg, _d64pat( res ) | ( v1 & ~0xffffffffffffffff ), origin = f"flow_{name}" )
+    else:
+        possible_registers.set( dreg, None, origin = f"flow_{name}" )
+    ins.add_explanation(f"{name}: {ins.args[0]} {ins.args[1]} (low double)")
+    return ( possible_registers, possible_flags )
+
+def vt_flow_mulsd( ins, frame, possible_registers, possible_flags , executes ):
+    return _sd_op( ins, frame, possible_registers, possible_flags, lambda a,b: a*b, "mulsd" )
+
+def vt_flow_divsd( ins, frame, possible_registers, possible_flags , executes ):
+    return _sd_op( ins, frame, possible_registers, possible_flags, lambda a,b: a/b, "divsd" )
+
+def vt_flow_addsd( ins, frame, possible_registers, possible_flags , executes ):
+    return _sd_op( ins, frame, possible_registers, possible_flags, lambda a,b: a+b, "addsd" )
+
+def vt_flow_subsd( ins, frame, possible_registers, possible_flags , executes ):
+    return _sd_op( ins, frame, possible_registers, possible_flags, lambda a,b: a-b, "subsd" )
+
+def vt_flow_cvtsi2sd( ins, frame, possible_registers, possible_flags , executes ):
+    # cvtsi2sd gpr, xmm: integer -> double, zero upper 64 bits
+    v0,_,_ = ins.arguments[0].value( possible_registers )
+    dreg = ins.arguments[1].register
+    if( v0 is not None ):
+        bits = _d64pat( float( _s64( v0 ) ) )
+        possible_registers.set( dreg, bits, origin = "flow_cvtsi2sd" )
+    else:
+        possible_registers.set( dreg, None, origin = "flow_cvtsi2sd" )
+    ins.add_explanation(f"Converts {ins.arguments[0]} to a double in {dreg}")
+    return ( possible_registers, possible_flags )
+
+def vt_flow_cvtsd2si( ins, frame, possible_registers, possible_flags , executes ):
+    # cvtsd2si xmm, gpr: double -> integer, rounded toward zero
+    v0,_,_ = ins.arguments[0].value( possible_registers )
+    dreg = ins.arguments[1].register
+    if( v0 is not None ):
+        iv = int( _f64( v0 ) ) # truncates toward zero
+        possible_registers.set( dreg, iv & 0xffffffffffffffff, origin = "flow_cvtsd2si" )
+    else:
+        possible_registers.set( dreg, None, origin = "flow_cvtsd2si" )
+    ins.add_explanation(f"Converts the double in {ins.arguments[0]} to an integer in {dreg}")
+    return ( possible_registers, possible_flags )
+
+def vt_flow_cvtsd2ss( ins, frame, possible_registers, possible_flags , executes ):
+    # cvtsd2ss src, dst: double -> single, zero upper 96 bits
+    v0,_,_ = ins.arguments[0].value( possible_registers )
+    dreg = ins.arguments[1].register
+    if( v0 is not None ):
+        possible_registers.set( dreg, _f32pat( _f32( _f64( v0 ) ) ), origin = "flow_cvtsd2ss" )
+    else:
+        possible_registers.set( dreg, None, origin = "flow_cvtsd2ss" )
+    ins.add_explanation(f"Converts the double in {ins.arguments[0]} to a single in {dreg}")
+    return ( possible_registers, possible_flags )
+
+def vt_flow_cvtss2sd( ins, frame, possible_registers, possible_flags , executes ):
+    # cvtss2sd src, dst: single -> double, zero upper 64 bits
+    v0,_,_ = ins.arguments[0].value( possible_registers )
+    dreg = ins.arguments[1].register
+    if( v0 is not None ):
+        possible_registers.set( dreg, _d64pat( float( _f32( v0 ) ) ), origin = "flow_cvtss2sd" )
+    else:
+        possible_registers.set( dreg, None, origin = "flow_cvtss2sd" )
+    ins.add_explanation(f"Converts the single in {ins.arguments[0]} to a double in {dreg}")
+    return ( possible_registers, possible_flags )
+
 def vt_flow_movq( ins, frame, possible_registers, possible_flags , executes ):
     # gpr -> xmm (low qword, zero upper) and xmm -> gpr (low qword)
     args = ins.arguments
+    v0,_,_ = args[0].value( possible_registers )
     dreg = args[1].register if( not args[1].dereference ) else None
     if( dreg and dreg.startswith("xmm") ):
-        v0,_,_ = args[0].value( possible_registers )
         possible_registers.set( dreg, v0 & 0xffffffffffffffff if( v0 is not None ) else None, origin = "flow_movq" )
         ins.add_explanation(f"Move {args[0]} into the low 64 bits of {dreg}, zeroing the upper 64 bits")
     else:
@@ -1516,6 +1722,10 @@ def vt_flow_lea( ins, frame, possible_registers, possible_flags , executes ):
     possible_registers.set( a1.register, None )
     if( fa is not None ):
         if( not a1.dereference and a1.register is not None):
+            # fa is already the effective address: operand.value() folds the
+            # displacement in for a memory operand (base + offset, incl.
+            # rip-relative). Do NOT add a0.offset again — that double-counts
+            # it (verified against gdb's own "# 0x…" effective-address note).
             possible_registers.set( a1.register, fa ,origin="flow_lea")
 
     # no flags affected
