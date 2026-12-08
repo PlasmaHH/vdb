@@ -545,45 +545,68 @@ def reg( r, rd, qm = "?", frame = None ):
         except:
             return (None,True)
         q = qm
-    return (str(ret),q)
+
+    # Never use str() on the gdb.Value for display: recent gdb honours
+    # `print color` there and smuggles its own ansi colours into vdb's
+    # output. Convert gdb values straight to int (int() on a gdb.Value does
+    # not go through the string formatter); values already coming from the
+    # possible register set are ints and must be left alone (xint would
+    # misparse a decimal like 14 as hex 0x14).
+    if( ret is not None and not isinstance(ret, int) ):
+        try:
+            ret = int( ret )
+        except:
+            pass
+    return (ret,q)
 
 def param_str( syscall, val, ptype, pname, register, questionable ):
+    # Returns a (text, display length) pair — the table layer's currency —
+    # so pointer values can carry vdb's own colours without tripping
+    # add_extra's uncoloured-string guard.
+    import vdb.color
     if( val is not None ):
         try:
             val = gdb.parse_and_eval(f"({ptype})({val})")
         except:
             # assume the type is not known, we fall back to void* then
             val = gdb.parse_and_eval(f"(void*)({val})")
+        # int(gdb.Value) bypasses gdb's string formatter entirely — recent
+        # gdb honours `print color` there, which would smuggle its own ansi
+        # colours into vdb's output.
+        try:
+            val = int( val )
+        except:
+            val = None
 
         emap = enum_maps.get(f"{syscall}:{pname}",None)
         fm = flag_maps.get(f"{syscall}:{pname}",None)
         fo = format_options.get(f"{syscall}:{pname}",None)
 
-        if( emap is not None ):
-            ename = emap.get(vdb.util.mint(val),None)
-            if( ename is not None ):
-                val = f"{val}({ename})"
-        elif( fm is not None ):
-            fs = ""
-            for f in fm:
-                val = int(val)
-                if( val & f[1] ):
-                    fs += f[0] + "|"
-            if( len(fs) > 0 ):
-                fs = fs[:-1]
-            if( fo is not None ):
+        ptr = ( ptype or "" ).endswith("*")
+        if( ptr and val is not None ):
+            import vdb.pointer
+            ret = vdb.color.concat( [ ( f"{pname}[{register}] = ", 0 ), vdb.pointer.colors( val ), ( questionable, 0 ) ] )
+            return ret
+        if( val is not None ):
+            if( emap is not None ):
+                ename = emap.get(val,None)
+                val = f"{val}({ename})" if( ename is not None ) else f"{val}"
+            elif( fm is not None ):
+                fs = ""
+                for f in fm:
+                    if( val & f[1] ):
+                        fs += f[0] + "|"
+                if( len(fs) > 0 ):
+                    fs = fs[:-1]
+                if( fo is not None ):
+                    val = fo(val)
+                val = f"{val}({fs})"
+            elif( fo is not None ):
                 val = fo(val)
-            val = f"{val}({fs})"
-        elif( fo is not None ):
-            val = fo(val)
-    else:
+    if( val is None ):
         val = "???"
 
-    ret = f"{pname}[{register}] = {val}"
-    ret += questionable
-#    if( questionable ):
-#        ret += "?"
-    return ret
+    return vdb.color.concat( [ ( f"{pname}[{register}] = ", 0 ), ( f"{val}", 0 ), ( questionable, 0 ) ] )
 
 class syscall:
 
@@ -596,23 +619,27 @@ class syscall:
 
     def to_str( self, registers, qm = "?", frame = None ):
 
-        ret = f"{self.name}[{self.nr}]( "
+        import vdb.color
+        ret = ( "", 0 )
+        ret = vdb.color.concat( ret, f"{self.name}[{self.nr}]( " )
         for p in self.parameters:
             rval,q = reg(p.register,registers,qm,frame)
-            ret += param_str(self.name,rval,p.types[0],p.names[0],p.register, q)
-            ret += ","
-        ret = ret[:-1]
+            ret = vdb.color.concat( ret, param_str(self.name,rval,p.types[0],p.names[0],p.register, q) )
+            ret = vdb.color.concat( ret, "," )
+        # remove trailing ","
+        ret = ( ret[0][:-1], ret[1]-1 )
 
         if( len(self.optional_paramters) > 0 ):
             if( len(self.parameters) > 0 ):
-                ret += ","
+                ret = vdb.color.concat( ret, "," )
             for o in self.optional_paramters:
                 rval,q = reg(o.register,registers,qm,frame)
-                ret += param_str(self.name,rval,o.types[0],o.names[0],o.register,q)
-                ret += ","
-            ret = ret[:-1]
+                ret = vdb.color.concat( ret, param_str(self.name,rval,o.types[0],o.names[0],o.register,q) )
+                ret = vdb.color.concat( ret, "," )
+            # remove trailing ","
+            ret = ( ret[0][:-1], ret[1]-1 )
 
-        ret += ")"
+        ret = vdb.color.concat( ret, ")" )
         return ret
 
     def clobber( self, registers ):
