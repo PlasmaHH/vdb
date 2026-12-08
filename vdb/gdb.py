@@ -154,6 +154,10 @@ class Frame:
             reg = reg.name if hasattr(reg,"name") else reg
         return self.reg_values.get( reg )
 
+    def find_sal( self ):
+        # no debug symbols in the mock; callers must handle the error
+        raise error("no debugging symbols found")
+
     def architecture( self ):
         reglist = self.__class__.arch_regs
         class arch:
