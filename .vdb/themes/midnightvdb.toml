@@ -204,3 +204,9 @@ marker = "#FF4500"
 7 = "#FFB6C1"
 8 = "#FF69B4"
 9 = "#FF1493"
+
+[cui.colors]
+primary = "#00CED1"  # DarkTurquoise - borders/titles/accent
+success = "#98FB98"  # PaleGreen - register names
+error = "#FF6347"  # Tomato - pane/status errors
+foreground = "#E0FFFF"  # LightCyan - default text

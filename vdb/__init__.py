@@ -87,7 +87,7 @@ enable_rtt       = vdb.config.parameter( "vdb-enable-rtt",True)
 enable_table     = vdb.config.parameter( "vdb-enable-table",True)
 enable_bmp       = vdb.config.parameter( "vdb-enable-bmp",True)
 enable_theme     = vdb.config.parameter( "vdb-enable-theme",True)
-enable_cui       = vdb.config.parameter( "vdb-enable-cui",False)
+enable_cui       = vdb.config.parameter( "vdb-enable-cui",True)
 enable_reconnect = vdb.config.parameter( "vdb-enable-reconnect",True)
 
 
